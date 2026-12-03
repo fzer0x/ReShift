@@ -131,7 +131,7 @@ fi
 
 log_info "Launching $FRIDA_SERVER_NAME on port $FRIDA_PORT..."
 
-setsid nohup "$FRIDA_PATH" -l 0.0.0.0:"$FRIDA_PORT" > /dev/null 2>&1 &
+setsid nohup "$FRIDA_PATH" -l 127.0.0.1:"$FRIDA_PORT" > /dev/null 2>&1 &
 
 sleep 3
 FINAL_PID=$(pgrep -f "$FRIDA_SERVER_NAME")

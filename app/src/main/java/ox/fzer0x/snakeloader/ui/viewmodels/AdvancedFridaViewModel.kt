@@ -27,6 +27,7 @@ class AdvancedFridaViewModel(
     val fridaStatus = mutableStateOf<Map<String, Any>>(emptyMap())
     val downloadProgress = mutableStateOf("")
     val isDownloading = mutableStateOf(false)
+    val showRebootDialog = mutableStateOf(false)
 
     val useExceptorOff = mutableStateOf(settingsManager.useExceptorOff)
     val useRuntimeV8 = mutableStateOf(settingsManager.useRuntimeV8)
@@ -133,6 +134,7 @@ class AdvancedFridaViewModel(
                 downloadProgress.value = "$type v$latestVersion installed!"
                 setFridaStatus(fridaManager.getFridaStatus())
                 setAvailableBinaries(fridaManager.getAvailableBinaries())
+                showRebootDialog.value = true
             } else {
                 downloadProgress.value = "Installation of $type failed"
             }
@@ -159,6 +161,7 @@ class AdvancedFridaViewModel(
 
             val binaryTypes = listOf("server", "inject", "cli", "gadget")
             var allSuccess = true
+            var anySuccess = false
 
             for (type in binaryTypes) {
                 downloadProgress.value = "Downloading $type ($latestVersion)..."
@@ -167,11 +170,18 @@ class AdvancedFridaViewModel(
                 }
                 if (!success) {
                     allSuccess = false
+                } else {
+                    anySuccess = true
                 }
             }
 
-            if (allSuccess) {
-                downloadProgress.value = "All Frida binaries (v$latestVersion) installed!"
+            if (anySuccess) {
+                if (allSuccess) {
+                    downloadProgress.value = "All Frida binaries (v$latestVersion) installed!"
+                } else {
+                    downloadProgress.value = "Some binaries installed, but others failed"
+                }
+                showRebootDialog.value = true
             } else {
                 downloadProgress.value = "Some binaries failed to install"
             }

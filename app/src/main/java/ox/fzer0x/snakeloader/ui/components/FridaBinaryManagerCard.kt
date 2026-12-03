@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
 import ox.fzer0x.snakeloader.FridaBinaryDownloader
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.ui.theme.SuccessGreen
-import ox.fzer0x.snakeloader.ui.theme.WarningOrange
+import ox.fzer0x.snakeloader.utils.ShellExecutor
 
 data class FridaBinaryItem(
     val key: String,
@@ -35,6 +35,7 @@ fun FridaBinaryManagerCard(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    var showRebootDialog by remember { mutableStateOf(false) }
     var isDownloading by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf("") }
     var latestGitHubRelease by remember { mutableStateOf<String?>(null) }
@@ -110,6 +111,7 @@ fun FridaBinaryManagerCard(
             if (success) {
                 downloadProgress = "Installed $type successfully!"
                 refreshTrigger++
+                showRebootDialog = true
             } else {
                 downloadProgress = "Failed to install $type"
             }
@@ -126,19 +128,29 @@ fun FridaBinaryManagerCard(
 
             val types = listOf("server", "inject", "cli", "gadget")
             var allSuccess = true
+            var anySuccess = false
 
             for (type in types) {
                 downloadProgress = "Downloading $type ($targetVersion)..."
                 val success = downloader.downloadAndInstall(targetVersion, type) { progress ->
                     downloadProgress = progress
                 }
-                if (!success) allSuccess = false
+                if (!success) {
+                    allSuccess = false
+                } else {
+                    anySuccess = true
+                }
             }
 
-            if (allSuccess) {
-                downloadProgress = "All Frida binaries updated to $targetVersion!"
+            if (anySuccess) {
+                if (allSuccess) {
+                    downloadProgress = "All Frida binaries updated to $targetVersion!"
+                } else {
+                    downloadProgress = "Some binaries installed, but others failed"
+                }
+                showRebootDialog = true
             } else {
-                downloadProgress = "Some binaries failed to install"
+                downloadProgress = "Failed to install binaries"
             }
             refreshTrigger++
             isDownloading = false
@@ -300,5 +312,54 @@ fun FridaBinaryManagerCard(
                 )
             }
         }
+    }
+
+    if (showRebootDialog) {
+        AlertDialog(
+            onDismissRequest = { showRebootDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.RestartAlt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(28.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "Reboot Device Required",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Frida binaries were updated successfully. A device reboot is recommended to apply binary changes and re-initialize Frida daemons and stealth hooks.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRebootDialog = false
+                        ShellExecutor.execute("reboot", useRoot = true)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shape = ReShiftButtonShape
+                ) {
+                    Icon(Icons.Default.RestartAlt, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Reboot now", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { showRebootDialog = false },
+                    shape = ReShiftButtonShape
+                ) {
+                    Text("Reboot later", fontWeight = FontWeight.Bold)
+                }
+            },
+            shape = ReShiftDialogShape
+        )
     }
 }

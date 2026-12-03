@@ -3,7 +3,7 @@
 **ReShift** is an advanced, high-performance Android security research, dynamic analysis, and reverse engineering suite. It unites the power of **Frida**, **Zygisk**, **C++ JNI On-Device GGUF LLM inference** (`llama.cpp`), **SQLite IL2CPP Inspector**, and **anti-detection stealth mechanics** into a mobile-first Jetpack Compose Material 3 interface.
 
 <p align="center">
-  <img src="screenshot/screenshot-1.jpg" width="350" alt="ReShift Screenshot">
+  <img src="screenshot-1.jpg" width="350" alt="ReShift Screenshot">
 </p>
 
 ---

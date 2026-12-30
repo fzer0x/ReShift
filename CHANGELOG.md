@@ -4,7 +4,7 @@ All notable changes, design system unification, IL2CPP Inspector features, Frida
 
 ---
 
-## [1.3.0] - Non-Root Frida APK Patcher, Elite Offset Solver, Capstone/Keystone ASM Engine, Native Memory Scanner, Runtime DEX Unpacker, IL2CPP Snapshot Diffing & Audit, LLM Power Management, Beginner Mode, Native Spoofer 2.0 & Security Hardening
+## [1.3.0] - Non-Root Frida APK Patcher, Offset Solver, Capstone/Keystone ASM Engine, Native Memory Scanner, Runtime DEX Unpacker, IL2CPP Snapshot Diffing & Audit, LLM Power Management, Beginner Mode, Native Spoofer 2.0 & Security Hardening
 
 ### Autonomous AI Agent RE Tool-Calling, GBNF Grammar Decoding & `.rshift` Recipes (`AutonomousAgentEngine.kt`, `AgentToolExecutor.kt`, `AgentGbnfGrammars.kt`, `ReShiftRecipe.kt`, `ReShiftRecipeManager.kt`, `llama-bridge.cpp`)
 - **Expanded `AgentTool` Suite**: Added 4 new reverse engineering tools alongside `QueryDb`, `ListModules`, and `InspectMemory`:

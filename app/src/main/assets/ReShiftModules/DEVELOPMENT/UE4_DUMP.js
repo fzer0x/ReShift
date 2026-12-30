@@ -1,17 +1,45 @@
-// UE4 DUMPER
-// Unreal Engine 4 Dumper for Frida
-// Unknown author, 2024
+/**
+ * @name Universal UE4 / UE5 Dumper & Inspector
+ * @description High-speed in-memory SDK and metadata dumper for Unreal Engine 4 & 5 mobile games (arm64, arm, x64).
+ * Extracts GUObjectArray, GNames, UClasses, UScriptStructs, UFunctions (RVA offsets),
+ * UProperties/FProperties, and UEnums with streaming RPC and device JSON dump.
+ * @author ReShift Security Research
+ * @arch arm64, arm, x64
+ * @category unreal
+ * @tags ue4, ue5, unreal, dumper, inspector, rpc, native
+ */
 
-console.log("[***] UE4_DUMP.js loaded and script started [***]");
+'use strict';
 
-var moduleBase;
-var appId;
-var GUObjectArray;
-var GName;
+console.log("[***] ReShift Universal UE4 / UE5 Dumper loaded [***]");
+
+// ============================================================================
+// 1. CONFIGURATION & GLOBAL STATE
+// ============================================================================
+var moduleBase = null;
+var moduleSize = 0;
+var targetModuleName = null;
+var appId = (typeof TARGET_PACKAGE !== 'undefined' && TARGET_PACKAGE) ? TARGET_PACKAGE : 
+            ((typeof APP_ID !== 'undefined' && APP_ID) ? APP_ID : "");
+
+if (!appId || appId === "unknown_ue4_app") {
+    try {
+        const f = new File("/proc/self/cmdline", "r");
+        const s = f.readLine();
+        f.close();
+        if (s) {
+            appId = s.split('\x00')[0].trim();
+        }
+    } catch(e) {}
+}
+
+var GUObjectArray = null;
+var GName = null;
+var known_GUObjectArray_Offset = null;
+var known_GName_Offset = null;
 
 var nameIds = [];
-var enumClasses = [];
-var enumClassStr = "";
+var dumpedClassNames = new Set();
 var platform = Process.platform;
 var arch = Process.arch;
 var isBeforeUE425 = false;
@@ -19,14 +47,70 @@ var isActorDump = false;
 
 var processInternal_offset = null;
 var processEvent_offset = null;
-var processEvent = null;
 var doHookProcessEvent = false;
-var processEventFilterOutRegex;
+var processEventFilterOutRegex = null;
 
-var O_RDONLY = 0;
-var SEEK_SET = 0;
-var _open = null, _close = null, _lseek = null, _read = null;
+var O_RDWR = 0x0002;
+var O_CREAT = 0x0040;
+var O_TRUNC = 0x0200;
+var _open = null, _close = null, _lseek = null, _read = null, _write = null;
 
+// ============================================================================
+// 2. LOGGING & DUAL-PROTOCOL IPC EMISSION
+// ============================================================================
+function emitStatus(status, details) {
+    const msg = "[UE4_STATUS] " + status + (details ? " " + details : "");
+    console.log(msg);
+    try {
+        send({
+            type: "UE4_STATUS",
+            status: String(status),
+            details: String(details || "")
+        });
+    } catch (e) {}
+}
+
+// ============================================================================
+// 3. ANDROID 16 / GSI TREBLE STABILITY & ANTI-CRASH GUARDS
+// ============================================================================
+(function installCrashGuards() {
+    function waitForJava(cb) {
+        if (typeof Java !== 'undefined' && Java.available) {
+            Java.perform(cb);
+        } else {
+            setTimeout(function() { waitForJava(cb); }, 60);
+        }
+    }
+    waitForJava(function() {
+        try {
+            // Retrieve actual package name from ActivityThread if appId is not set
+            if (!appId || appId === "unknown_ue4_app") {
+                try {
+                    const ActivityThread = Java.use('android.app.ActivityThread');
+                    const app = ActivityThread.currentApplication();
+                    if (app) {
+                        appId = app.getPackageName();
+                    }
+                } catch(e) {}
+            }
+
+            var MediaCodec = Java.use('android.media.MediaCodec');
+            var IOException = Java.use('java.io.IOException');
+            MediaCodec.createByCodecName.overload('java.lang.String').implementation = function(name) {
+                emitStatus("ANTICRASH", "Prevented GSI MediaCodec crash: disabled hardware decoder " + name);
+                throw IOException['$new']('GSI hardware MediaCodec disabled to prevent SIGSEGV in libmedia.so');
+            };
+            MediaCodec.createDecoderByType.overload('java.lang.String').implementation = function(type) {
+                emitStatus("ANTICRASH", "Prevented GSI MediaCodec crash: disabled decoder for " + type);
+                throw IOException['$new']('GSI hardware MediaCodec disabled to prevent SIGSEGV in libmedia.so');
+            };
+        } catch(e) {}
+    });
+})();
+
+// ============================================================================
+// 4. NATIVE FILE WRITER ENGINE
+// ============================================================================
 function findExportAnywhere(name) {
     let addr = null;
     try {
@@ -44,500 +128,627 @@ function findExportAnywhere(name) {
     return null;
 }
 
-function bypassExit() {
-    console.log("[*] Exit bypass disabled for stealth.");
-}
-
 function initNativeFunctions() {
     if (_open) return;
-    console.log("[*] Initializing native functions...");
     try {
         const openPtr = findExportAnywhere("open");
         const closePtr = findExportAnywhere("close");
         const lseekPtr = findExportAnywhere("lseek");
         const readPtr = findExportAnywhere("read");
+        const writePtr = findExportAnywhere("write");
 
-        if (openPtr && closePtr && lseekPtr && readPtr) {
+        if (openPtr && closePtr && writePtr) {
             _open = new NativeFunction(openPtr, "int", ["pointer", "int", "int"]);
             _close = new NativeFunction(closePtr, "int", ["int"]);
-            _lseek = new NativeFunction(lseekPtr, "int", ["int", "int", "int"]);
-            _read = new NativeFunction(readPtr, "int", ["int", "pointer", "int"]);
-            console.log("[+] Native functions initialized successfully.");
-        } else {
-            console.log("[!] Failed to find core native functions!");
+            _write = new NativeFunction(writePtr, "int", ["int", "pointer", "int"]);
+            if (lseekPtr) _lseek = new NativeFunction(lseekPtr, "int", ["int", "int", "int"]);
+            if (readPtr) _read = new NativeFunction(readPtr, "int", ["int", "pointer", "int"]);
         }
     } catch (e) {
-        console.log("[!] Native function init error: " + e);
+        console.log("[!] Native function init warning: " + e);
     }
 }
 
-// Global Exception Handler to prevent Frida from disconnecting on script errors
-Process.setExceptionHandler(function (details) {
-    console.log("[!!!] SCRIPT CRASH DETECTED [!!!]");
-    console.log("Details: " + JSON.stringify(details, null, 2));
-    console.log("Address: " + details.address);
-    if (details.context) {
-        console.log("PC: " + details.context.pc);
-    }
-    return false; // Terminate process, but we at least see why
-});
+class NativeFileWriter {
+    constructor(pkgName) {
+        initNativeFunctions();
+        this.fd = -1;
+        this.filePath = null;
 
-// Global
+        const candidates = [];
+        if (pkgName) {
+            candidates.push("/data/data/" + pkgName + "/cache/ue4_dump.json");
+        }
+        candidates.push("/data/local/tmp/ue4_dump.json");
+        candidates.push("/sdcard/Download/ue4_dump.json");
+
+        if (_open && _write) {
+            for (let path of candidates) {
+                try {
+                    const cPath = Memory.allocUtf8String(path);
+                    const fd = _open(cPath, O_RDWR | O_CREAT | O_TRUNC, 438 /* 0666 */);
+                    if (fd >= 0) {
+                        this.fd = fd;
+                        this.filePath = path;
+                        break;
+                    }
+                } catch (e) {}
+            }
+        }
+    }
+
+    static writeDoneFlag(pkgName, totalClasses) {
+        if (!_open || !_write) return;
+        const doneCandidates = [];
+        if (pkgName) {
+            doneCandidates.push("/data/data/" + pkgName + "/cache/ue4_done.flag");
+            doneCandidates.push("/data/user/0/" + pkgName + "/cache/ue4_done.flag");
+        }
+        doneCandidates.push("/data/local/tmp/ue4_done.flag");
+        const payload = "DONE:" + (totalClasses || 0) + "\n";
+        for (let path of doneCandidates) {
+            try {
+                const cPath = Memory.allocUtf8String(path);
+                const fd = _open(cPath, O_RDWR | O_CREAT | O_TRUNC, 438 /* 0666 */);
+                if (fd >= 0) {
+                    const buf = Memory.allocUtf8String(payload);
+                    _write(fd, buf, payload.length);
+                    if (_close) _close(fd);
+                    break;
+                }
+            } catch (e) {}
+        }
+    }
+
+    write(str) {
+        if (this.fd < 0 || !_write) return;
+        try {
+            const buf = Memory.allocUtf8String(str);
+            const len = Process.pointerSize === 8 ? str.length : str.length;
+            _write(this.fd, buf, len);
+        } catch (e) {}
+    }
+
+    flush() {}
+
+    close() {
+        if (this.fd >= 0 && _close) {
+            try {
+                _close(this.fd);
+            } catch (e) {}
+            this.fd = -1;
+        }
+    }
+}
+
+// ============================================================================
+// 5. UNREAL ENGINE STRUCTURAL OFFSETS & GLOBALS
+// ============================================================================
 var FUObjectItemPadd = 0x0;
-var FUObjectItemSize = 0x18;
-// SDK
-var offset_FUObjectArray_TUObjectArray = 0x10;
-var offset_TUObjectArray_NumElements = 0x14;
-// FNamePool
-var FNameStride = 0x2
-var offset_GName_FNamePool = platform == "linux" ? 0x30 : 0xc0;
+var FUObjectItemSize = (Process.pointerSize === 8) ? 0x18 : 0x10;
+
+var offset_FUObjectArray_TUObjectArray = (Process.pointerSize === 8) ? 0x10 : 0x08;
+var offset_TUObjectArray_NumElements = (Process.pointerSize === 8) ? 0x14 : 0x0C;
+
+var FNameStride = 0x2;
+var offset_GName_FNamePool = (platform === "linux") ? 0x30 : 0xC0;
 var offset_FNamePool_CurrentBlock = 0x8;
-var offset_FNamePool_CurrentByteCursor = 0xc;
-var offset_FNamePool_Blocks = 0x10;
-// FNameEntry
+var offset_FNamePool_CurrentByteCursor = 0xC;
+var offset_FNamePool_Blocks = (Process.pointerSize === 8) ? 0x10 : 0x08;
+
 var offset_FNameEntry_Info = 0;
 var FNameEntry_LenBit = 6;
 var offset_FNameEntry_String = 0x2;
-//Class: UObject
+
+// Class: UObject
 var offset_UObject_InternalIndex = 0xC;
 var offset_UObject_ClassPrivate = 0x10;
 var offset_UObject_FNameIndex = 0x18;
 var offset_UObject_OuterPrivate = 0x20;
-//Class: UField
+
+// Class: UField
 var offset_UField_Next = 0x28;
-//Class: UStruct
+
+// Class: UStruct
 var offset_UStruct_SuperStruct = 0x40;
 var offset_UStruct_Children = 0x48;
 var offset_UStruct_ChildProperties = 0x50;
-//Class: FField
+
+// Class: FField (UE4.25+)
 var offset_FField_Class = 0x8;
 var offset_FField_Next = 0x20;
 var offset_FField_Name = 0x28;
-//Class: UEnum
-var offset_UENum_Names = null;
-var offset_UENum_Count = null;
-var offset_UENum_Max = null;
-var enumItemSize = null;
-//Class: UFunction
+
+// Class: UEnum
+var offset_UENum_Names = 0x40;
+var offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
+var offset_UENum_Max = offset_UENum_Count + 0x4;
+var enumItemSize = 0x10;
+
+// Class: UFunction
 var offset_UFunction_FunctionFlags = 0xb0;
 var offset_UFunction_Func = offset_UFunction_FunctionFlags + 0x28;
-//Class: UProperty (FProperty in UE4.25+)
+
+// Class: UProperty (FProperty in UE4.25+)
 var offset_UProperty_ElementSize = 0x38;
 var offset_UProperty_PropertyFlags = 0x40;
 var offset_UProperty_OffsetInternal = 0x4c;
 var offset_UProperty_size = 0x78;
-//Class: UBoolProperty
+
+// Specific Property Offsets
 var offset_UBoolProperty_FieldSize = null;
 var offset_UBoolProperty_ByteOffset = null;
 var offset_UBoolProperty_ByteMask = null;
 var offset_UBoolProperty_FieldMask = null;
-//Class: UObjectProperty
 var offset_UObjectProperty_PropertyClass = null;
-//Class: UClassProperty
 var offset_UClassProperty_MetaClass = null;
-//Class: UInterfaceProperty
 var offset_UInterfaceProperty_InterfaceClass = null;
-//Class: UArrayProperty
 var offset_UArrayProperty_InnerProperty = null;
-//Class: UMapProperty
 var offset_UMapProperty_KeyProp = null;
 var offset_UMapProperty_ValueProp = null;
-//Class: USetProperty
 var offset_USetProperty_ElementProp = null;
-//Class: UStructProperty
 var offset_UStructProperty_Struct = null;
-//Class: UEnumProperty
 var offset_UEnumProperty_EnumClass = null;
-//Class: UWorld
-var offset_UWorld_PersistentLevel = 0x30;
-//Class: ULevel
-var offset_ULevel_AActors = 0x98;
-var offset_ULevel_AActorsCount = 0xA0;
 
-function setOffsetProperty(offset_UProperty_size) {
-    offset_UBoolProperty_FieldMask = offset_UProperty_size + 0x3
+function setOffsetProperty(propSize) {
+    offset_UBoolProperty_FieldMask = propSize + 0x3;
     offset_UBoolProperty_ByteMask = offset_UBoolProperty_FieldMask - 0x1;
     offset_UBoolProperty_ByteOffset = offset_UBoolProperty_ByteMask - 0x1;
     offset_UBoolProperty_FieldSize = offset_UBoolProperty_ByteOffset - 0x1;
 
-    offset_UObjectProperty_PropertyClass = offset_UProperty_size;
+    offset_UObjectProperty_PropertyClass = propSize;
+    offset_UClassProperty_MetaClass = propSize + Process.pointerSize;
+    offset_UInterfaceProperty_InterfaceClass = propSize;
+    offset_UArrayProperty_InnerProperty = propSize;
 
-    offset_UClassProperty_MetaClass = offset_UProperty_size + Process.pointerSize;
+    offset_UMapProperty_KeyProp = propSize;
+    offset_UMapProperty_ValueProp = propSize + Process.pointerSize;
 
-    offset_UInterfaceProperty_InterfaceClass = offset_UProperty_size;
-
-    offset_UArrayProperty_InnerProperty = offset_UProperty_size;
-
-    offset_UMapProperty_KeyProp = offset_UProperty_size;
-    offset_UMapProperty_ValueProp = offset_UProperty_size + Process.pointerSize;
-
-    offset_USetProperty_ElementProp = offset_UProperty_size;
-
-    offset_UStructProperty_Struct = offset_UProperty_size;
-
-    offset_UEnumProperty_EnumClass = offset_UProperty_size + Process.pointerSize;
+    offset_USetProperty_ElementProp = propSize;
+    offset_UStructProperty_Struct = propSize;
+    offset_UEnumProperty_EnumClass = propSize + Process.pointerSize;
 }
 
-function setOffset(appId) {
-    // Mortal Kombat(Android) offsets from AndUE4Dumper(https://github.com/MJx0/AndUE4Dumper)
-    if (appId === "com.wb.goog.mkx") {  // UE 4.27.2
-        // FNamePool
-        FNameStride = 0x4
-        // FNameEntry
+function setOffset(targetAppId) {
+    emitStatus("CONFIG", "Configuring UE4 schema offsets for target: " + (targetAppId || "Generic UE4/UE5"));
+
+    // Mortal Kombat (Android) - UE 4.27.2
+    if (targetAppId === "com.wb.goog.mkx") {
+        FNameStride = 0x4;
         offset_FNameEntry_Info = 0x4;
         FNameEntry_LenBit = 1;
         offset_FNameEntry_String = 0x6;
-        //Class: UField
         offset_UField_Next = 0x30;
-        //Class: UObject
         offset_UObject_OuterPrivate = 0x28;
-        //Class: UStruct
         offset_UStruct_SuperStruct = 0x48;
         offset_UStruct_Children = 0x50;
         offset_UStruct_ChildProperties = 0x58;
-        //Class: UFunction
         offset_UFunction_FunctionFlags = 0xb8;
         offset_UFunction_Func = offset_UFunction_FunctionFlags + 0x28;
-        //Class: UProperty
         offset_UProperty_ElementSize = 0x3c;
         offset_UProperty_size = 0x80;
-        //UEnum
         offset_UENum_Names = 0x48;
         offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
         offset_UENum_Max = offset_UENum_Count + 0x4;
         enumItemSize = 0x18;
         setOffsetProperty(offset_UProperty_size);
-    } else if (appId === "com.vividgames.realboxing2" || appId === "com.kakaogames.odin" || appId === "com.kakaogames.twodin") {    // Real Boxing 2, Odin Vahalla Rising. UE4.24.3
+    } 
+    // Real Boxing 2, Odin Valhalla Rising (UE 4.24.3 - Pre-UE4.25)
+    else if (targetAppId === "com.vividgames.realboxing2" || targetAppId === "com.kakaogames.odin" || targetAppId === "com.kakaogames.twodin") {
         isBeforeUE425 = true;
-        //Class: UStruct
         offset_UStruct_SuperStruct = 0x40;
         offset_UStruct_Children = 0x48;
-        // no need before UE4.25
         offset_UStruct_ChildProperties = 0x0;
-        //Class: UFunction
         offset_UFunction_FunctionFlags = 0x98;
         offset_UFunction_Func = offset_UFunction_FunctionFlags + 0x28;
-        //Class: UProperty
         offset_UProperty_ElementSize = 0x34;
         offset_UProperty_PropertyFlags = 0x38;
         offset_UProperty_OffsetInternal = 0x44;
         offset_UProperty_size = 0x70;
-        //UEnum
         offset_UENum_Names = 0x40;
         offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
         offset_UENum_Max = offset_UENum_Count + 0x4;
         enumItemSize = 0x10;
         setOffsetProperty(offset_UProperty_size);
-    } else if (appId === "com.farlightgames.xgame.gp.kr") { // Dislyte(Android) from AndUE4Dumper(https://github.com/MJx0/AndUE4Dumper)
+    } 
+    // Dislyte (UE 4.24)
+    else if (targetAppId === "com.farlightgames.xgame.gp.kr") {
         isBeforeUE425 = true;
-        //Class: UStruct
         offset_UStruct_SuperStruct = 0x40;
         offset_UStruct_Children = 0x48;
         offset_UStruct_ChildProperties = 0x0;
-        //Class: UFunction
         offset_UFunction_FunctionFlags = 0x98;
         offset_UFunction_Func = offset_UFunction_FunctionFlags + 0x28;
-        //Class: UProperty
         offset_UProperty_ElementSize = 0x34;
         offset_UProperty_PropertyFlags = 0x38;
         offset_UProperty_OffsetInternal = 0x44;
         offset_UProperty_size = 0x70;
-        //UEnum
         offset_UENum_Names = 0x40;
         offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
         offset_UENum_Max = offset_UENum_Count + 0x4;
         enumItemSize = 0x10;
         setOffsetProperty(offset_UProperty_size);
-    } else if (appId === 'com.farlightgames.farlight84.iosglobal' || appId === 'com.miraclegames.farlight84' || appId === 'com.proximabeta.mf.uamo' || appId === 'com.tencent.mf.uam' || appId === 'com.wemade.nightcrows' || appId === 'com.ncsoft.lineagew' || appId === 'com.netease.octopath.kr' || appId === 'com.xd.TLglobal' || appId === 'com.vic.bc.kr' || appId ==='com.vic.bc.jp' || appId === "com.perfect.tof.gp" || appId === "com.tof.ios" || appId === 'com.netmarble.arthdal' || appId === 'com.kakaogames.archewar') {    // farlight 84(UE 4.25.3), Arena Breakout(kr, cn)(UE 4.26.1), Night Crows, LineageW, octopath traveler(UE 4.26.2), torchlight infinite(UE 4.26.2), Black Clover Mobile(kr, jp)(UE 4.27.2), Tower of Fantasy, Arthdal Chronicles(UE 4.27.1), ArcheAge War
-        //UEnum
-        offset_UENum_Names = 0x40;
-        offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
-        offset_UENum_Max = offset_UENum_Count + 0x4;
-        enumItemSize = 0x10;
-        setOffsetProperty(offset_UProperty_size);
-    } else if (appId === 'com.netease.ma100asia' || appId === 'com.netease.dbdena' || appId === 'com.kurogame.wutheringwaves.global') { // Dead by Daylight(UE 4.27.2), Wuthering Waves(UE 4.26.2)
-        // FNamePool
-        FNameStride = 0x4
-        // FNameEntry
+    } 
+    // Dead by Daylight, Wuthering Waves (UE 4.26 - 4.27)
+    else if (targetAppId === 'com.netease.ma100asia' || targetAppId === 'com.netease.dbdena' || targetAppId === 'com.kurogame.wutheringwaves.global') {
+        FNameStride = 0x4;
         offset_FNameEntry_Info = 0x4;
         FNameEntry_LenBit = 1;
         offset_FNameEntry_String = 0x6;
-        //Class: UField
         offset_UField_Next = 0x30;
-        //Class: UStruct
         offset_UStruct_SuperStruct = 0x48;
         offset_UStruct_Children = 0x50;
         offset_UStruct_ChildProperties = 0x58;
-        //Class: UFunction
         offset_UFunction_FunctionFlags = 0xb8;
         offset_UFunction_Func = offset_UFunction_FunctionFlags + 0x28;
-        //Class: UProperty
         offset_UProperty_ElementSize = 0x3c;
         offset_UProperty_PropertyFlags = 0x40;
         offset_UProperty_OffsetInternal = 0x4c;
         offset_UProperty_size = 0x80;
-        //UEnum
         offset_UENum_Names = 0x48;
         offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
         offset_UENum_Max = offset_UENum_Count + 0x4;
         enumItemSize = 0x18;
         setOffsetProperty(offset_UProperty_size);
-    } else if (appId === 'com.GreenGoGames.RooftopPrakourFreerun') {    // Rooftops Parkour Freerun (UE 5.4.2)
-        //Class: FField
+    } 
+    // Grand Mobile (RP Grand) - UE4
+    else if (targetAppId === 'com.Grand.Napal' || (targetAppId && targetAppId.indexOf('Grand.Napal') !== -1) || (targetAppId && targetAppId.indexOf('Napal') !== -1)) {
+        FNameStride = 0x2;
+        offset_GName_FNamePool = 0x0;
+        offset_FNamePool_Blocks = 0x40;
+        offset_FUObjectArray_TUObjectArray = 0x10;
+        offset_TUObjectArray_NumElements = 0x14;
+        FUObjectItemSize = 0x18;
+        known_GUObjectArray_Offset = 0xdc7f2d8;
+        known_GName_Offset = 0xdc3b000;
+        setOffsetProperty(offset_UProperty_size);
+    }
+    // Rooftops Parkour Freerun (UE 5.4.2)
+    else if (targetAppId === 'com.GreenGoGames.RooftopPrakourFreerun') {
         offset_FField_Class = 0x8;
         offset_FField_Next = 0x18;
         offset_FField_Name = 0x20;
-        //Class: UProperty
         offset_UProperty_ElementSize = 0x30;
         offset_UProperty_PropertyFlags = 0x38;
         offset_UProperty_OffsetInternal = 0x44;
         offset_UProperty_size = 0x70;
-        //UEnum
         offset_UENum_Names = 0x40;
         offset_UENum_Count = offset_UENum_Names + Process.pointerSize;
         offset_UENum_Max = offset_UENum_Count + 0x4;
         enumItemSize = 0x10;
         setOffsetProperty(offset_UProperty_size);
         offset_UArrayProperty_InnerProperty = offset_UProperty_size + Process.pointerSize;
-    } else {    // default
+    } 
+    // Generic Modern UE4.25+ / UE5 Defaults
+    else {
         setOffsetProperty(offset_UProperty_size);
     }
 }
 
+// ============================================================================
+// 6. SAFE HIGH-SPEED MEMORY READERS (Zero-overhead direct try/catch)
+// ============================================================================
+function isReadable(addr, size) {
+    if (!addr || addr.isNull() || addr.compare(ptr(0x1000)) <= 0) return false;
+    try {
+        addr.readU8();
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function safeReadPointer(addr) {
+    if (!addr || addr.isNull() || addr.compare(ptr(0x1000)) <= 0) return ptr(0);
+    try {
+        return addr.readPointer();
+    } catch (e) {
+        return ptr(0);
+    }
+}
+
+function safeReadU32(addr) {
+    if (!addr || addr.isNull() || addr.compare(ptr(0x1000)) <= 0) return 0;
+    try {
+        return addr.readU32();
+    } catch (e) {
+        return 0;
+    }
+}
+
+function safeReadU16(addr) {
+    if (!addr || addr.isNull() || addr.compare(ptr(0x1000)) <= 0) return 0;
+    try {
+        return addr.readU16();
+    } catch (e) {
+        return 0;
+    }
+}
+
+function safeReadU8(addr) {
+    if (!addr || addr.isNull() || addr.compare(ptr(0x1000)) <= 0) return 0;
+    try {
+        return addr.readU8();
+    } catch (e) {
+        return 0;
+    }
+}
+
+function safeReadU64(addr) {
+    if (!addr || addr.isNull() || addr.compare(ptr(0x1000)) <= 0) return 0;
+    try {
+        return addr.readU64();
+    } catch (e) {
+        return 0;
+    }
+}
+
+// ============================================================================
+// 7. UNREAL REFLECTION OBJECT MODELS
+// ============================================================================
 var UObject = {
     getClass: function(obj) {
-        var classPrivate = ptr(obj).add(offset_UObject_ClassPrivate).readPointer();
-        // console.log(`classPrivate: ${classPrivate}`);
-        return classPrivate;
+        if (!obj || ptr(obj).isNull()) return ptr(0);
+        return safeReadPointer(ptr(obj).add(offset_UObject_ClassPrivate));
     },
     getNameId: function(obj) {
-        // console.log(`obj: ${obj}`);
-        try {
-            var nameId = ptr(obj).add(offset_UObject_FNameIndex).readU32();
-            // console.log(`nameId: ${nameId}`);
-            return nameId;
-        } catch(e) {
-            return 0;
-        }
+        if (!obj || ptr(obj).isNull()) return 0;
+        return safeReadU32(ptr(obj).add(offset_UObject_FNameIndex));
     },
     getName: function(obj) {
-        if (this.isValid(obj)){
+        if (this.isValid(obj)) {
             return getFNameFromID(this.getNameId(obj));
-        } else {
-            return "None";
         }
+        return "None";
     },
     getClassName: function(obj) {
         if (this.isValid(obj)) {
             var classPrivate = this.getClass(obj);
             return this.getName(classPrivate);
-        } else {
-            return "None";
         }
+        return "None";
     },
     isValid: function(obj) {
-        var isValid = (ptr(obj) > 0 && this.getNameId(obj) > 0 && this.getClass(obj) > 0);
-        // console.log(`isValid: ${isValid}`);
-        return isValid;
+        if (!obj || ptr(obj).isNull()) return false;
+        var p = ptr(obj);
+        return p.compare(ptr(0x1000)) > 0 && this.getNameId(p) > 0 && this.getClass(p).compare(ptr(0x1000)) > 0;
     }
-}
+};
 
 var UField = {
-    getNext: function(field) {//UField*
-        // console.log(`field: ${field}`);
-        return field.add(offset_UField_Next).readPointer();
+    getNext: function(field) {
+        if (!field || ptr(field).isNull()) return ptr(0);
+        return safeReadPointer(ptr(field).add(offset_UField_Next));
     }
 };
 
 var FField = {
+    isValid: function(fField) {
+        if (!fField || ptr(fField).isNull()) return false;
+        var p = ptr(fField);
+        if (p.compare(ptr(0x1000)) <= 0) return false;
+        var classPtr = safeReadPointer(p.add(offset_FField_Class));
+        return !classPtr.isNull() && classPtr.compare(ptr(0x1000)) > 0;
+    },
     getName: function(fField) {
-        return getFNameFromID(fField.add(offset_FField_Name).readU32());
+        if (!fField || ptr(fField).isNull()) return "None";
+        return getFNameFromID(safeReadU32(ptr(fField).add(offset_FField_Name)));
     },
     getClassName: function(fField) {
-        return getFNameFromID(fField.add(offset_FField_Class).readPointer().readU32());
+        if (!fField || ptr(fField).isNull()) return "None";
+        var classPtr = safeReadPointer(ptr(fField).add(offset_FField_Class));
+        return getFNameFromID(safeReadU32(classPtr));
     },
-    getNext: function(fField) {//UField*
-        return fField.add(offset_FField_Next).readPointer();
+    getNext: function(fField) {
+        if (!fField || ptr(fField).isNull()) return ptr(0);
+        return safeReadPointer(ptr(fField).add(offset_FField_Next));
     }
 };
 
 var UStruct = {
-    getSuperClass: function(structz) {//UStruct*
-        // console.log(`UStruct.getSuperClass structz: ${structz}`);
-        return structz.add(offset_UStruct_SuperStruct).readPointer()
+    getSuperClass: function(structz) {
+        if (!structz || ptr(structz).isNull()) return ptr(0);
+        return safeReadPointer(ptr(structz).add(offset_UStruct_SuperStruct));
     },
-    getChildren: function(structz) {//UField*
-        // console.log(`UStruct.getChildren structz: ${structz}`);
-        return structz.add(offset_UStruct_Children).readPointer();
+    getChildren: function(structz) {
+        if (!structz || ptr(structz).isNull()) return ptr(0);
+        return safeReadPointer(ptr(structz).add(offset_UStruct_Children));
     },
-    getChildProperties: function(structz) {//UField*
-        // console.log(`UStruct.getChildProperties structz: ${structz}`);
-        return structz.add(offset_UStruct_ChildProperties).readPointer();
+    getChildProperties: function(structz) {
+        if (!structz || ptr(structz).isNull()) return ptr(0);
+        return safeReadPointer(ptr(structz).add(offset_UStruct_ChildProperties));
     },
     getClassName: function(clazz) {
         return UObject.getName(clazz);
     },
-    getClassPath: function(object) {
-        var clazz = UObject.getClass(object);
-        var classname = UObject.getName(clazz);
-
-        var superclass = this.getSuperClass(clazz);
-        while (UObject.isValid(superclass)) {
-            classname += ".";
-            classname += UObject.getName(superclass);
-
-            superclass = this.getSuperClass(superclass);
-        }
-
-        return classname;
-    },
     getStructClassPath: function(clazz) {
         var classname = UObject.getName(clazz);
-
         var superclass = this.getSuperClass(clazz);
-        while (UObject.isValid(superclass)) {
-            // console.log(`superclass: ${superclass}`)
-            classname += ".";
-            classname += UObject.getName(superclass);
-
+        let depth = 0;
+        while (UObject.isValid(superclass) && depth < 20) {
+            classname += "." + UObject.getName(superclass);
             superclass = this.getSuperClass(superclass);
+            depth++;
         }
-
         return classname;
     }
-}
+};
 
 var UFunction = {
     getFunctionFlags: function(func) {
-        return func.add(offset_UFunction_FunctionFlags).readU32();
+        if (!func || ptr(func).isNull()) return 0;
+        return safeReadU32(ptr(func).add(offset_UFunction_FunctionFlags));
     },
     getFunc: function(func) {
-        // console.log(`func: ${func}`)
-        return func.add(offset_UFunction_Func).readPointer();
+        if (!func || ptr(func).isNull()) return ptr(0);
+        return safeReadPointer(ptr(func).add(offset_UFunction_Func));
     }
 };
 
 var UProperty = {
     getElementSize: function(prop) {
-        return prop.add(offset_UProperty_ElementSize).readU32();
+        return safeReadU32(ptr(prop).add(offset_UProperty_ElementSize));
     },
     getPropertyFlags: function(prop) {
-        return prop.add(offset_UProperty_PropertyFlags).readU64()
+        return safeReadU64(ptr(prop).add(offset_UProperty_PropertyFlags));
     },
     getOffset: function(prop) {
-        return prop.add(offset_UProperty_OffsetInternal).readU32();
+        return safeReadU32(ptr(prop).add(offset_UProperty_OffsetInternal));
     }
 };
 
 var UBoolProperty = {
-    getFieldSize: function(prop) {
-        return prop.add(offset_UBoolProperty_FieldSize).readU8();
-    },
-    getByteOffset: function(prop) {
-        // console.log(`prop: ${prop}`)
-        return prop.add(offset_UBoolProperty_ByteOffset).readU8();
-    },
-    getByteMask: function(prop) {
-        return prop.add(offset_UBoolProperty_ByteMask).readU8();
-    },
-    getFieldMask: function(prop) {
-        return prop.add(offset_UBoolProperty_FieldMask).readU8();
-    },
+    getFieldSize: function(prop) { return safeReadU8(ptr(prop).add(offset_UBoolProperty_FieldSize)); },
+    getByteOffset: function(prop) { return safeReadU8(ptr(prop).add(offset_UBoolProperty_ByteOffset)); },
+    getByteMask: function(prop) { return safeReadU8(ptr(prop).add(offset_UBoolProperty_ByteMask)); },
+    getFieldMask: function(prop) { return safeReadU8(ptr(prop).add(offset_UBoolProperty_FieldMask)); }
 };
 
 var UObjectProperty = {
-    getPropertyClass: function(prop) {//class UClass*
-        return prop.add(offset_UObjectProperty_PropertyClass).readPointer();
+    getPropertyClass: function(prop) {
+        return safeReadPointer(ptr(prop).add(offset_UObjectProperty_PropertyClass));
     }
 };
 
 var UClassProperty = {
-    getMetaClass: function(prop) {//class UClass*
-        return prop.add(offset_UClassProperty_MetaClass).readPointer();
+    getMetaClass: function(prop) {
+        return safeReadPointer(ptr(prop).add(offset_UClassProperty_MetaClass));
     }
 };
 
 var UInterfaceProperty = {
-    getInterfaceClass: function(prop) {//class UClass*
-        return prop.add(offset_UInterfaceProperty_InterfaceClass).readPointer();
+    getInterfaceClass: function(prop) {
+        return safeReadPointer(ptr(prop).add(offset_UInterfaceProperty_InterfaceClass));
     }
 };
 
 var UArrayProperty = {
-    getInner: function(prop) {//UProperty*
-        return prop.add(offset_UArrayProperty_InnerProperty).readPointer();
+    getInner: function(prop) {
+        return safeReadPointer(ptr(prop).add(offset_UArrayProperty_InnerProperty));
     }
 };
 
 var UMapProperty = {
-    getKeyProp: function(prop) {//UProperty*
-        return prop.add(offset_UMapProperty_KeyProp).readPointer();
-    },
-    getValueProp: function(prop) {//UProperty*
-        return prop.add(offset_UMapProperty_ValueProp).readPointer();
-    }
+    getKeyProp: function(prop) { return safeReadPointer(ptr(prop).add(offset_UMapProperty_KeyProp)); },
+    getValueProp: function(prop) { return safeReadPointer(ptr(prop).add(offset_UMapProperty_ValueProp)); }
 };
 
 var USetProperty = {
-    getElementProp: function(prop) {//UProperty*
-        return prop.add(offset_USetProperty_ElementProp).readPointer();
+    getElementProp: function(prop) {
+        return safeReadPointer(ptr(prop).add(offset_USetProperty_ElementProp));
     }
 };
 
 var UStructProperty = {
-    getStruct: function(prop) {//UStruct*
-        return prop.add(offset_UStructProperty_Struct).readPointer();
+    getStruct: function(prop) {
+        return safeReadPointer(ptr(prop).add(offset_UStructProperty_Struct));
     }
 };
 
 var UEnum = {
-    getNamesArray: function(en) {
-        return en.add(offset_UENum_Names).readPointer();
-    },
-    getCount: function(en) {
-        return en.add(offset_UENum_Count).readU32();
-    }
-}
+    getNamesArray: function(en) { return safeReadPointer(ptr(en).add(offset_UENum_Names)); },
+    getCount: function(en) { return safeReadU32(ptr(en).add(offset_UENum_Count)); }
+};
 
 var UEnumProperty = {
-    getEnum: function(prop) {
-        return prop.add(offset_UEnumProperty_EnumClass).readPointer();
-    },
-    getName: function(prop) {
-        return UObject.getName(this.getEnum(prop));
-    }
-}
+    getEnum: function(prop) { return safeReadPointer(ptr(prop).add(offset_UEnumProperty_EnumClass)); },
+    getName: function(prop) { return UObject.getName(this.getEnum(prop)); }
+};
 
 var UByteProperty = {
-    getEnum: function(prop) {
-        return prop.add(offset_UProperty_size).readPointer();
-    },
-    getName: function(prop) {
-        return UObject.getName(this.getEnum(prop));
+    getEnum: function(prop) { return safeReadPointer(ptr(prop).add(offset_UProperty_size)); },
+    getName: function(prop) { return UObject.getName(this.getEnum(prop)); }
+};
+
+// ============================================================================
+// 8. FNAME & GUOBJECT RESOLUTION
+// ============================================================================
+var GNameBlocksBase = null;
+
+function isRealFNamePoolBlock0(block0) {
+    try {
+        if (!block0 || block0.isNull() || block0.compare(ptr(0x10000)) < 0) return false;
+        if (!isReadable(block0, 96)) return false;
+
+        const bytes = block0.readByteArray(96);
+        const u8 = new Uint8Array(bytes);
+
+        // UE 4.23+ / UE5 FNamePool Block 0 starts with FNameEntry #0:
+        // 2-byte header: isWide = (header & 1) == 0, len = (header >> 6) == 4, followed by "None"
+        const header0 = u8[0] | (u8[1] << 8);
+        const isWide0 = header0 & 1;
+        const len0 = header0 >> 6;
+        const hasExactNoneEntry0 = (
+            isWide0 === 0 &&
+            len0 === 4 &&
+            u8[2] === 0x4E && // 'N'
+            u8[3] === 0x6F && // 'o'
+            u8[4] === 0x6E && // 'n'
+            u8[5] === 0x65    // 'e'
+        );
+
+        let ascii = "";
+        for (let i = 0; i < u8.length; i++) {
+            const b = u8[i];
+            ascii += (b >= 32 && b <= 126) ? String.fromCharCode(b) : " ";
+        }
+
+        const hasCoreProp = (
+            ascii.indexOf("ByteProperty") !== -1 ||
+            ascii.indexOf("IntProperty") !== -1 ||
+            ascii.indexOf("BoolProperty") !== -1
+        );
+
+        if (hasExactNoneEntry0 && hasCoreProp) {
+            return true;
+        }
+        // Some custom UE4 forks shift FNameEntry header size (e.g. 4-byte header)
+        if (ascii.indexOf("None") !== -1 && ascii.indexOf("None") <= 16 && hasCoreProp) {
+            return true;
+        }
+        return false;
+    } catch (e) {
+        return false;
     }
 }
 
 function getFNameFromID(index) {
     try {
+        if ((!GName && !GNameBlocksBase) || index < 0) return "None";
+
         var Block = index >> 16;
         var Offset = index & 65535;
 
-        if (!GName) return "None";
+        var chunkCandidates = [];
+        if (GNameBlocksBase) {
+            chunkCandidates.push(GNameBlocksBase.add(Block * Process.pointerSize));
+        }
+        if (GName) {
+            chunkCandidates.push(GName.add(offset_GName_FNamePool).add(offset_FNamePool_Blocks + Block * Process.pointerSize));
+            chunkCandidates.push(GName.add(offset_FNamePool_Blocks + Block * Process.pointerSize));
+            chunkCandidates.push(GName.add(Block * Process.pointerSize));
+        }
 
-        var FNamePool = GName.add(offset_GName_FNamePool);
-        var NamePoolChunkPtr = FNamePool.add(offset_FNamePool_Blocks + Block * Process.pointerSize);
-        if (NamePoolChunkPtr.isNull()) return "None";
-
-        var NamePoolChunk = NamePoolChunkPtr.readPointer();
-        if (NamePoolChunk.isNull()) return "None";
+        var NamePoolChunk = null;
+        for (let chunkPtr of chunkCandidates) {
+            if (isReadable(chunkPtr, Process.pointerSize)) {
+                let cand = safeReadPointer(chunkPtr);
+                if (!cand.isNull() && cand.compare(ptr(0x10000)) > 0 && isReadable(cand, 16)) {
+                    NamePoolChunk = cand;
+                    break;
+                }
+            }
+        }
+        if (!NamePoolChunk) return "None";
 
         var FNameEntry = NamePoolChunk.add(FNameStride * Offset);
+        if (!isReadable(FNameEntry, 4)) return "None";
 
         var FNameEntryHeader;
         if (offset_FNameEntry_Info !== 0) {
-            FNameEntryHeader = FNameEntry.add(offset_FNameEntry_Info).readU16();
+            FNameEntryHeader = safeReadU16(FNameEntry.add(offset_FNameEntry_Info));
         } else {
-            FNameEntryHeader = FNameEntry.readU16();
+            FNameEntryHeader = safeReadU16(FNameEntry);
         }
 
         var str_addr = FNameEntry.add(offset_FNameEntry_String);
@@ -545,13 +756,17 @@ function getFNameFromID(index) {
         var wide = FNameEntryHeader & 1;
 
         if (wide) return "widestr";
-
-        if (str_length > 0 && str_length < 250) {
-            return str_addr.readUtf8String(str_length);
+        if (str_length <= 0 || str_length > 256) {
+            str_length = FNameEntryHeader >> 6;
         }
-    } catch (e) {
-        // Silent catch to prevent script termination during mass dumping
-    }
+        if (str_length > 0 && str_length < 256 && isReadable(str_addr, str_length)) {
+            return str_addr.readUtf8String(str_length) || "None";
+        }
+        if (isReadable(str_addr, 4)) {
+            let s = str_addr.readUtf8String(64);
+            if (s && s.length > 0) return s;
+        }
+    } catch (e) {}
     return "None";
 }
 
@@ -559,87 +774,72 @@ function getUObjectBaseObjectFromId(index) {
     try {
         if (!GUObjectArray) return ptr(0);
 
-        var TUObjectArrayPtr = GUObjectArray.add(offset_FUObjectArray_TUObjectArray);
-        if (TUObjectArrayPtr.isNull()) return ptr(0);
-
-        var TUObjectArray = TUObjectArrayPtr.readPointer();
-        if (TUObjectArray.isNull()) return ptr(0);
+        var TUObjectArray = GUObjectArray.add(offset_FUObjectArray_TUObjectArray);
+        var chunkArray = safeReadPointer(TUObjectArray);
+        if (chunkArray.isNull() || chunkArray.compare(ptr(0x10000)) < 0) {
+            TUObjectArray = GUObjectArray;
+            chunkArray = safeReadPointer(TUObjectArray);
+        }
+        if (chunkArray.isNull() || chunkArray.compare(ptr(0x10000)) < 0) return ptr(0);
 
         var chunkIndex = parseInt(index / 0x10000);
-        var chunkPtr = TUObjectArray.add(chunkIndex * Process.pointerSize);
-        if (chunkPtr.isNull()) return ptr(0);
+        var chunkPtr = chunkArray.add(chunkIndex * Process.pointerSize);
+        var FUObjectItemChunk = safeReadPointer(chunkPtr);
+        if (FUObjectItemChunk.isNull() || FUObjectItemChunk.compare(ptr(0x10000)) < 0) return ptr(0);
 
-        var FUObjectItemObjects = chunkPtr.readPointer();
-        if (FUObjectItemObjects.isNull()) return ptr(0);
-
-        var objectPtr = FUObjectItemObjects.add(FUObjectItemPadd + (index % 0x10000) * FUObjectItemSize);
-        if (objectPtr.isNull()) return ptr(0);
-
-        return objectPtr.readPointer();
+        var objectPtr = FUObjectItemChunk.add(FUObjectItemPadd + (index % 0x10000) * FUObjectItemSize);
+        return safeReadPointer(objectPtr);
     } catch (e) {
         return ptr(0);
     }
 }
 
-function resolveProp(recurrce, prop) {
-    if (prop) {
-        if (isBeforeUE425) {
-            var cname = UObject.getClassName(prop);
-        } else {
-            var cname = FField.getClassName(prop);
-        }
-        // console.log(`resolveProp cname: ${cname}`);
+// Function Flag mapping
+var funcFlags = [
+    { flag: 0x00000001, name: "Final" },
+    { flag: 0x00000002, name: "RequiredAPI" },
+    { flag: 0x00000004, name: "BlueprintAuthorityOnly" },
+    { flag: 0x00000008, name: "BlueprintCosmetic" },
+    { flag: 0x00000400, name: "Native" },
+    { flag: 0x00000800, name: "Event" },
+    { flag: 0x00002000, name: "Static" },
+    { flag: 0x00020000, name: "Public" },
+    { flag: 0x00040000, name: "Private" },
+    { flag: 0x00080000, name: "Protected" },
+    { flag: 0x00200000, name: "Exec" },
+    { flag: 0x01000000, name: "Net" },
+    { flag: 0x02000000, name: "NetReliable" },
+    { flag: 0x04000000, name: "BlueprintCallable" },
+    { flag: 0x08000000, name: "BlueprintEvent" },
+    { flag: 0x10000000, name: "BlueprintPure" },
+    { flag: 0x40000000, name: "Const" }
+];
 
-        if (cname === "ObjectProperty" || cname === "WeakObjectProperty"
-            || cname === "LazyObjectProperty" || cname === "AssetObjectProperty"
-            || cname === "SoftObjectProperty") {
-            var propertyClass = UObjectProperty.getPropertyClass(prop);
-            recurrce.push(...[propertyClass]);
-            return UObject.getName(propertyClass) + "*";
-        } else if (cname === "ClassProperty" || cname === "AssetClassProperty" ||
-                   cname === "SoftClassProperty") {
+function resolveProp(prop) {
+    if (!prop || ptr(prop).isNull()) return "void*";
+    try {
+        var cname = isBeforeUE425 ? UObject.getClassName(prop) : FField.getClassName(prop);
+        if (cname === "ObjectProperty" || cname === "WeakObjectProperty" || cname === "LazyObjectProperty" || cname === "SoftObjectProperty") {
+            var propClass = UObjectProperty.getPropertyClass(prop);
+            return UObject.getName(propClass) + "*";
+        } else if (cname === "ClassProperty" || cname === "SoftClassProperty") {
             var metaClass = UClassProperty.getMetaClass(prop);
-            recurrce.push(...[metaClass]);
-            return "class " + UObject.getName(metaClass);
-        } else if (cname === "InterfaceProperty") {
-            var interfaceClass = UInterfaceProperty.getInterfaceClass(prop);
-            recurrce.push(...[interfaceClass]);
-            return "interface class" + UObject.getName(interfaceClass);
+            return "TSubclassOf<" + UObject.getName(metaClass) + ">";
         } else if (cname === "StructProperty") {
-            var Struct = UStructProperty.getStruct(prop);
-            // console.log(`StructProperty addr: ${Struct}`);
-            recurrce.push(...[Struct]);
-            return UObject.getName(Struct);
+            var structObj = UStructProperty.getStruct(prop);
+            return UObject.getName(structObj);
         } else if (cname === "ArrayProperty") {
-            return resolveProp(recurrce, UArrayProperty.getInner(prop)) + "[]";
+            return "TArray<" + resolveProp(UArrayProperty.getInner(prop)) + ">";
         } else if (cname === "SetProperty") {
-            return "<" + resolveProp(recurrce, USetProperty.getElementProp(prop)) + ">";
+            return "TSet<" + resolveProp(USetProperty.getElementProp(prop)) + ">";
         } else if (cname === "MapProperty") {
-            return "<" + resolveProp(recurrce, UMapProperty.getKeyProp(prop)) + "," +
-                   resolveProp(recurrce, UMapProperty.getValueProp(prop)) + ">";
+            return "TMap<" + resolveProp(UMapProperty.getKeyProp(prop)) + ", " + resolveProp(UMapProperty.getValueProp(prop)) + ">";
         } else if (cname === "BoolProperty") {
             return "bool";
         } else if (cname === "ByteProperty") {
-            var enumObj = UByteProperty.getEnum(prop);
-            if (offset_UENum_Names !== null && UObject.isValid(enumObj)) {
-                var enumName = UByteProperty.getName(prop);
-                if (!enumClasses.includes(enumName)) {
-                    enumClasses.push(enumName);
-                    enumClassStr += "enum " + enumName + " {";
-                    for (var count = 0; count < UEnum.getCount(enumObj); count++) {
-                        var index = UEnum.getNamesArray(enumObj).add(count * enumItemSize).readU32();
-                        enumClassStr += "\n\t" + getFNameFromID(index).replace(enumName + "::", "")
-                    }
-                    enumClassStr += "\n};\n";
-                    return "enum " + enumName;
-                } else {
-                    return "enum " + enumName;
-                }
-            } else {
-                return "byte";
-            }
+            return "uint8";
         } else if (cname === "IntProperty") {
-            return "int";
+            return "int32";
         } else if (cname === "Int8Property") {
             return "int8";
         } else if (cname === "Int16Property") {
@@ -652,788 +852,864 @@ function resolveProp(recurrce, prop) {
             return "uint32";
         } else if (cname === "UInt64Property") {
             return "uint64";
-        } else if (cname === "DoubleProperty") {
-            return "double";
         } else if (cname === "FloatProperty") {
             return "float";
-        } else if (cname === "EnumProperty") {
-            var enumName = UEnumProperty.getName(prop);
-            if (offset_UENum_Names !== null) {
-                var enumObj = UEnumProperty.getEnum(prop);
-                if (!enumClasses.includes(enumName)) {
-                    enumClasses.push(enumName);
-                    enumClassStr += "enum " + enumName + " {";
-                    for (var count = 0; count < UEnum.getCount(enumObj); count++) {
-                        var index = UEnum.getNamesArray(enumObj).add(count * enumItemSize).readU32();
-                        enumClassStr += "\n\t" + getFNameFromID(index).replace(enumName + "::", "")
-                    }
-                    enumClassStr += "\n};\n";
-                    return "enum " + enumName;
-                } else {
-                    return "enum " + enumName;
-                }
-            } else {
-                return "enum " + enumName;
-            }
+        } else if (cname === "DoubleProperty") {
+            return "double";
         } else if (cname === "StrProperty") {
             return "FString";
-        } else if (cname === "TextProperty") {
-            return "FText";
         } else if (cname === "NameProperty") {
             return "FName";
-        } else if (cname === "DelegateProperty" || cname === "MulticastDelegateProperty") {
-            return "delegate";
-        } else {
-            if (isBeforeUE425) {
-                return UObject.getName(prop) + "(" + cname + ")";
-            } else {
-                return FField.getName(prop) + "(" + cname + ")";
-            }
-        }
-    }
-    return "NULL";
-}
-
-function writeStructChild(childprop) {
-    var recurrce = [];
-    var child = childprop;
-    // console.log(`writeStructChild child before validation: ${child}`);
-    while (UObject.isValid(child)) {
-        var prop = child;
-        if (isBeforeUE425) {
-            var oname = UObject.getName(prop);
-            var cname = UObject.getClassName(prop);
-        } else {
-            var oname = FField.getName(prop);
-            var cname = FField.getClassName(prop);
-        }
-        // console.log(`writeStructChild child after validation: ${child}`);
-        // console.log(`oname: ${oname}, cname: ${cname}`);
-        if (cname === "ObjectProperty" || cname === "WeakObjectProperty" || cname === "LazyObjectProperty" || cname === "AssetObjectProperty" || cname === "SoftObjectProperty") {
-            var propertyClass = UObjectProperty.getPropertyClass(prop);
-            console.log(`\t${UObject.getName(propertyClass)}* ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-            recurrce.push(propertyClass);
-        } else if (cname === "ClassProperty" || cname === "AssetClassProperty" || cname === "SoftClassProperty") {
-            var metaClass = UClassProperty.getMetaClass(prop);
-            console.log(`\tclass ${UObject.getName(metaClass)}* ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-            recurrce.push(metaClass);
-        } else if (cname === "InterfaceProperty") {
-            var interfaceClass = UInterfaceProperty.getInterfaceClass(prop);
-            console.log(`\tinterface class ${UObject.getName(interfaceClass)}* ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`)
-        } else if (cname === "StructProperty") {
-            var Struct = UStructProperty.getStruct(prop);
-            console.log(`\t${UObject.getName(Struct)} ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-            recurrce.push(Struct);
-        } else if (cname === "ArrayProperty") {
-            console.log(`\t${resolveProp(recurrce, UArrayProperty.getInner(prop))}[] ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "SetProperty") {
-            console.log(`\t${resolveProp(recurrce, USetProperty.getElementProp(prop))} ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "MapProperty") {
-            console.log(`\t<${resolveProp(recurrce, UMapProperty.getKeyProp(prop))}, ${resolveProp(recurrce, UMapProperty.getValueProp(prop))}> ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "BoolProperty") {
-            console.log(`\tbool ${oname} //(ByteOffset: ${ptr(UBoolProperty.getByteOffset(prop))}, ByteMask: ${UBoolProperty.getByteMask(prop)}, FieldMask: ${UBoolProperty.getFieldMask(prop)}) [Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "ByteProperty") {
-            var enumObj = UByteProperty.getEnum(prop);
-            if (offset_UENum_Names !== null && UObject.isValid(enumObj)) {
-                var enumName = UByteProperty.getName(prop);
-                console.log(`\tenum ${enumName} ${oname} { //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-                for (var count = 0; count < UEnum.getCount(enumObj); count++) {
-                    var index = UEnum.getNamesArray(enumObj).add(count * enumItemSize).readU32();
-                    console.log(`\t\t${getFNameFromID(index).replace(enumName + "::", "")}`)
-                }
-                console.log("\t};")
-            } else {
-                console.log(`\tbyte ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-            }
-        } else if (cname === "IntProperty") {
-            console.log(`\tint ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "Int8Property") {
-            console.log(`\tint8 ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "Int16Property") {
-            console.log(`\tint16 ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "Int64Property") {
-            console.log(`\tint64 ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "UInt16Property") {
-            console.log(`\tint16 ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "UInt32Property") {
-            console.log(`\tint32 ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "UInt64Property") {
-            console.log(`\tint64 ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "DoubleProperty") {
-            console.log(`\tdouble ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "FloatProperty") {
-            console.log(`\tfloat ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "EnumProperty") {
-            var enumName = UEnumProperty.getName(prop);
-            if (offset_UENum_Names !== null) {
-                var enumObj = UEnumProperty.getEnum(prop);
-                console.log(`\tenum ${enumName} ${oname} { //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-                for (var count = 0; count < UEnum.getCount(enumObj); count++) {
-                    var index = UEnum.getNamesArray(enumObj).add(count * enumItemSize).readU32();
-                    console.log(`\t\t${getFNameFromID(index).replace(enumName + "::", "")}`)
-                }
-                console.log("\t};")
-            } else {
-                console.log(`\tenum ${enumName} ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-            }
-        } else if (cname === "StrProperty") {
-            console.log(`\tFString ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
         } else if (cname === "TextProperty") {
-            console.log(`\tFText ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "NameProperty") {
-            console.log(`\tFName ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "DelegateProperty" || cname === "MulticastDelegateProperty" || cname === "MulticastInlineDelegateProperty" || cname === "MulticastSparseDelegateProperty") {
-            console.log(`\tdelegate ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (cname === "XigPtrProperty") {
-            console.log(`\tXigPtrProperty ${oname}; //[Offset: ${ptr(UProperty.getOffset(prop))}, Size: ${UProperty.getElementSize(prop)}]`);
-        } else if (isBeforeUE425) {
-            if (cname.startsWith("Function") || cname === "DelegateFunction") {
-                var returnVal = "void";
-                var params = "";
-                var flags = "";
-
-                var funcParam = UStruct.getChildren(prop);
-                // console.log(`funcParam: ${funcParam});
-                while (UObject.isValid(funcParam)) {
-                    var PropertyFlags = UProperty.getPropertyFlags(funcParam);
-                    // console.log(`PropertyFlags: ${PropertyFlags});
-                    if ((PropertyFlags & 0x0000000000000400) == 0x0000000000000400) {
-                        returnVal = resolveProp(recurrce, funcParam);
-                    } else {
-                        if ((PropertyFlags & 0x0000000000000100) == 0x0000000000000100) {
-                            params += "out ";
-                        }
-                        /*if((PropertyFlags & 0x0000000008000000) == 0x0000000008000000){
-                            params += "ref ";
-                        }*/
-                        if ((PropertyFlags & 0x0000000000000002) == 0x0000000000000002) {
-                            params += "const ";
-                        }
-                        // console.log(`funcParam will go in...: ${funcParam});
-                        params += resolveProp(recurrce, funcParam);
-                        // params += "blahblah";
-                        params += " ";
-                        params += UObject.getName(funcParam);
-                        params += ", ";
-                    }
-
-                    funcParam = UField.getNext(funcParam);
-                }
-
-                if (params.length > 0) {
-                    params = params.slice(0, -2);
-                }
-
-                var FunctionFlags = UFunction.getFunctionFlags(prop);
-                // console.log(`FunctionFlags: ${FunctionFlags});
-
-                if ((FunctionFlags & 0x00002000) == 0x00002000) {
-                    returnVal = "static " + returnVal;
-                }
-                /*if((FunctionFlags & 0x00000001) == 0x00000001){
-                    returnVal = "final " + returnVal;
-                }
-                if((FunctionFlags & 0x00020000) == 0x00020000){
-                    returnVal = "public " + returnVal;
-                }
-                if((FunctionFlags & 0x00040000) == 0x00040000){
-                    returnVal = "private " + returnVal;
-                }
-                if((FunctionFlags & 0x00080000) == 0x00080000){
-                    returnVal = "protected " + returnVal;
-                }*/
-
-                for (let mapping of funcFlags) {
-                    if ((FunctionFlags & mapping.flag) == mapping.flag) {
-                        flags += `${mapping.name}|`
-                    }
-                }
-
-                console.log(`\t${returnVal} ${oname}(${params}); // ${UFunction.getFunc(prop).sub(moduleBase)} ${flags !== "" ? ("[" + flags.slice(0, -1) + "]") : ""} ${isActorDump ? ("// Object addr: " + child) : ""}`);
-            } else if (cname === "Class" || cname === "Package") {
-            } else {
-                console.log(`\t${cname} ${oname}; //[Size: ${UProperty.getElementSize(prop)}]`);
-            }
-        } else {
-            console.log(`\t${cname} ${oname}; //[Size: ${UProperty.getElementSize(prop)}]`);
+            return "FText";
+        } else if (cname === "EnumProperty") {
+            return UEnumProperty.getName(prop);
         }
-
-        if (isBeforeUE425) {
-            child = UField.getNext(child);
-        } else {
-            child = FField.getNext(child);
-        }
-    }
-    return recurrce;
-}
-
-var funcFlags = [
-    {flag:0x00000001, name: "Final"},   // Function is final (prebindable, non-overridable function).
-	{flag:0x00000004, name: "BlueprintAuthorityOly"},   // Function will only run if the object has network authority
-	{flag:0x00000008, name: "BlueprinCosmetic"},    // Function is cosmetic in nature and should not be invoked on dedicated servers
-	{flag:0x00000400, name: "Native"},  // Native function.
-	{flag:0x00000800, name: "Event"},   // Event function.
-	{flag:0x00002000, name: "Static"},  // Static function.
-    {flag:0x00008000, name: "UbergraphFunction"},   // Function is used as the merge 'ubergraph' for a blueprint, only assigned when using the persistent 'ubergraph' frame
-    {flag:0x00010000, name: "MulticastDlegate"},    // Function is a multi-cast delegate signature (also requires FUNC_Delegate to be set!)
-    {flag:0x00100000, name: "Delegate"},    // Function is delegate signature (either single-cast or multi-cast, depending on whether FUNC_MulticastDelegate is set.)
-    {flag:0x04000000, name: "BlueprintCallable"},    // function can be called from blueprint code
-	{flag:0x08000000, name: "BlueprintEvent"},  // function can be overridden/implemented from a blueprint
-	{flag:0x10000000, name: "BlueprintPure"},    // function can be called from blueprint code, and is also pure (produces no side effects). If you set this, you should set FUNC_BlueprintCallable as well.
-    {flag:0x20000000, name: "EditorOnly"},  // function can only be called from an editor scrippt.
-    {flag:0x40000000, name: "Const"},   // function can be called from blueprint code, and only reads state (never writes state)
-]
-
-function writeStructChild_Func(childprop) {
-    var recurrce = [];
-    var child = childprop;
-    // console.log(`child: ${child}`);
-    while (UObject.isValid(child)) {
-        var prop = child;
-        var oname = UObject.getName(prop);
-
-        if (doHookProcessEvent && oname.match(processEventFilterOutRegex))
-            break;
-
-        var cname = UObject.getClassName(prop);
-        // console.log(`writeStructChild_Func child: ${child}`);
-        // console.log(`cname: ${cname}`);
-        if (cname.startsWith("Function") || cname === "DelegateFunction") {
-            var returnVal = "void";
-            var params = "";
-            var flags = "";
-
-            var funcParam = UStruct.getChildProperties(prop);
-            // console.log(`funcParam: ${funcParam});
-            while (UObject.isValid(funcParam)) {
-                var PropertyFlags = UProperty.getPropertyFlags(funcParam);
-                // console.log(`PropertyFlags: ${PropertyFlags});
-                if ((PropertyFlags & 0x0000000000000400) == 0x0000000000000400) {
-                    returnVal = resolveProp(recurrce, funcParam);
-                } else {
-                    if ((PropertyFlags & 0x0000000000000100) == 0x0000000000000100) {
-                        params += "out ";
-                    }
-                    /*if((PropertyFlags & 0x0000000008000000) == 0x0000000008000000){
-                        params += "ref ";
-                    }*/
-                    if ((PropertyFlags & 0x0000000000000002) == 0x0000000000000002) {
-                        params += "const ";
-                    }
-                    // console.log(`funcParam will go in...: ${funcParam});
-                    params += resolveProp(recurrce, funcParam);
-                    // params += "blahblah";
-                    params += " ";
-                    params += FField.getName(funcParam);
-                    params += ", ";
-                }
-
-                funcParam = FField.getNext(funcParam);
-            }
-
-            if (params.length > 0) {
-                params = params.slice(0, -2);
-            }
-
-            var FunctionFlags = UFunction.getFunctionFlags(prop);
-            // console.log(`FunctionFlags: ${FunctionFlags});
-
-            if ((FunctionFlags & 0x00002000) == 0x00002000) {
-                returnVal = "static " + returnVal;
-            }
-            /*if((FunctionFlags & 0x00000001) == 0x00000001){
-                returnVal = "final " + returnVal;
-            }
-            if((FunctionFlags & 0x00020000) == 0x00020000){
-                returnVal = "public " + returnVal;
-            }
-            if((FunctionFlags & 0x00040000) == 0x00040000){
-                returnVal = "private " + returnVal;
-            }
-            if((FunctionFlags & 0x00080000) == 0x00080000){
-                returnVal = "protected " + returnVal;
-            }*/
-
-            for (let mapping of funcFlags) {
-                if ((FunctionFlags & mapping.flag) == mapping.flag) {
-                    flags += `${mapping.name}|`
-                }
-            }
-
-            console.log(`\t${returnVal} ${oname}(${params}); // ${UFunction.getFunc(prop).sub(moduleBase)} ${flags !== "" ? ("[" + flags.slice(0, -1) + "]") : ""} ${isActorDump ? ("// Object addr: " + child) : ""}`);
-
-            if (processInternal_offset === null && flags.slice(0, -1).match(/^(?!.*Native).*Blue.*/)) {
-                processInternal_offset = UFunction.getFunc(prop).sub(moduleBase);
-            }
-        } else if (cname === "Class" || cname === "Package") {
-        } else {
-            console.log(`\t${cname} ${oname}; //[Size: ${UProperty.getElementSize(prop)}]`);
-        }
-
-        if (doHookProcessEvent)
-            break;
-
-        child = UField.getNext(child);
-    }
-    return recurrce;
-}
-
-function writeStruct(clazz) {
-    var recurrce = [];
-
-    var currStruct = clazz;
-    while (UObject.isValid(currStruct)) {
-        // console.log(`currStruct: ${currStruct}`)
-        var name = UObject.getName(currStruct);
-        // console.log(`name: ${name}`);
-        if (name === "None" || name.indexOf("/Game/") > -1 || name.indexOf("_png") > -1 || name === "") {
-            // console.log(`name is ${name} gonna break`);
-            break;
-        }
-
-        var nameId = UObject.getNameId(currStruct);
-        // console.log(nameId);
-        if (!nameIds.includes(nameId)) {
-            nameIds.push(nameId);
-            if (isActorDump) {
-                if (UStruct.getStructClassPath(currStruct) === 'Actor.Object') {
-                    console.log(`Class: ${UStruct.getStructClassPath(currStruct)} // ${currStruct}`)    // for debugging
-                    if (isBeforeUE425) {
-                        recurrce.push(...writeStructChild(UStruct.getChildren(currStruct)));
-                    } else {
-                        recurrce.push(...writeStructChild(UStruct.getChildProperties(currStruct)));
-                        recurrce.push(...writeStructChild_Func(UStruct.getChildren(currStruct)));
-                    }
-                }
-            } else {
-                console.log(`Class: ${UStruct.getStructClassPath(currStruct)}`)
-                if (isBeforeUE425) {
-                    recurrce.push(...writeStructChild(UStruct.getChildren(currStruct)));
-                } else {
-                    recurrce.push(...writeStructChild(UStruct.getChildProperties(currStruct)));
-                    recurrce.push(...writeStructChild_Func(UStruct.getChildren(currStruct)));
-                }
-            }
-        }
-        currStruct = UStruct.getSuperClass(currStruct);
-    }
-    // console.log(`recurse: ${recurrce}`);
-    for (var key in recurrce) {
-        writeStruct(recurrce[key]);
+        return cname || "void*";
+    } catch (e) {
+        return "void*";
     }
 }
 
-function dumpActor() {
-    isActorDump = true;
-    dumpSdk();
-}
+// ============================================================================
+// 9. HIGH-SPEED MEMORY SCANNER & HEURISTIC ENGINE
+// ============================================================================
+function safeScanPromise(pattern, perm) {
+    return new Promise(function(resolve) {
+        const mod = Process.findModuleByName(targetModuleName);
+        if (!mod) return resolve(null);
 
-function dumpObjects() {
-    if (GUObjectArray === undefined) {
-        console.log(`Do set(<moduleName>) first`);
-        return;
-    } else if (GUObjectArray === null) {
-        console.log(`Provide GUObjectArray address by GUObjectArray = moduleBase.add(<offset of GUObjectArray>);`);
-        return;
-    }
-    var ObjectCount = GUObjectArray.add(offset_FUObjectArray_TUObjectArray).add(offset_TUObjectArray_NumElements).readU32();
-    console.log(`ObjectCount: ${ObjectCount}`);
-
-    for (var i = 0; i < ObjectCount; i++) {
-        var UObjectBaseObject = getUObjectBaseObjectFromId(i);
-        if (UObject.isValid(UObjectBaseObject)) {
-            var name = UObject.getName(UObjectBaseObject);
-            var className = UObject.getClassName(UObjectBaseObject);
-            console.log(`${i}. Class: ${className}\n\tObjectName: ${name} // ${UObjectBaseObject}`);
-        }
-    }
-}
-
-function dumpSdk() {
-    if (GUObjectArray === undefined) {
-        console.log(`Do set(<moduleName>) first`);
-        return;
-    } else if (GUObjectArray === null) {
-        console.log(`Provide GUObjectArray address by GUObjectArray = moduleBase.add(<offset of GUObjectArray>);`);
-        return;
-    }
-    // empty below variables before performing the dump
-    if (nameIds.length > 0) nameIds.length = 0;
-    if (enumClasses.length > 0) enumClasses.length = 0;
-    if (enumClassStr != "") enumClassStr = "";
-
-    var ObjectCount = GUObjectArray.add(offset_FUObjectArray_TUObjectArray).add(offset_TUObjectArray_NumElements).readU32();
-
-    for (var i = 0; i < ObjectCount; i++) {
-        var UObjectBaseObject = getUObjectBaseObjectFromId(i);
-        if (UObject.isValid(UObjectBaseObject)) {
-            // console.log(`UObjectBaseObject: ${UObjectBaseObject}`);
-            var clazz = UObject.getClass(UObjectBaseObject);
-            writeStruct(clazz);
-        }
-    }
-    if (offset_UENum_Names !== null) console.log(enumClassStr);
-}
-
-var GNameSearchCompleted = false;
-var GUObjectArraySearchCompleted = false;
-var GNamePatternFoundAddr;
-var GUObjectArrayPatternFoundAddr;
-function scanMemoryForGName(scanStart, scanSize, mempattern) {
-    if (GNameSearchCompleted) {
-        console.log(`[*] Memory scan done for GName!`);
-        if (GNamePatternFoundAddr === undefined) {
-            GNamePatternFoundAddr = ptr(0x0);
-        }
-        return;
-    }
-    Memory.scan(scanStart, scanSize, mempattern, {
-        onMatch: function (address, size) {
-            if (GNameSearchCompleted) return;
-            GNamePatternFoundAddr = ptr(address);
-            GNameSearchCompleted = true;
-        },
-        onError: function(reason) {
-            var newstart = ptr(reason.match(/(0x[0-9a-f]+)/)[1]).add(0x4);
-            var newsize = scanSize - parseInt(newstart.sub(scanStart));
-            this.error = true;
-            scanMemoryForGName(newstart, newsize, mempattern);
-        },
-        onComplete: function() {
-            if (!this.error) {
-                GNameSearchCompleted = true;
-                scanMemoryForGName(scanStart, scanSize, mempattern);
-            }
-        }
-    })
-}
-
-function scanMemoryForGUObjectArray(scanStart, scanSize, mempattern) {
-    if (GUObjectArraySearchCompleted) {
-        console.log(`[*] Memory scan done for GUObjectArray!`);
-        if (GUObjectArrayPatternFoundAddr === undefined) {
-            GUObjectArrayPatternFoundAddr = ptr(0x0);
-        }
-        return;
-    }
-    Memory.scan(scanStart, scanSize, mempattern, {
-        onMatch: function (address, size) {
-            if (GUObjectArraySearchCompleted) return;
-            GUObjectArrayPatternFoundAddr = ptr(address);
-
-            if (appId === 'com.wemade.nightcrows' || appId === 'com.GreenGoGames.RooftopPrakourFreerun') {
-                var adrp, add;
-                var disasm = Instruction.parse(GUObjectArrayPatternFoundAddr);
-                adrp = disasm.operands.find(op => op.type === 'imm')?.value;
-
-                disasm = Instruction.parse(GUObjectArrayPatternFoundAddr.add(0x8));
-                add = disasm.operands.find(op => op.type === 'imm')?.value;
-
-                if (ptr(adrp).add(ptr(add)).readUtf8String() === "CloseDisregardForGC" || ptr(adrp).add(ptr(add)).readUtf8String() === "DisableDisregardForGC") {
-                    GUObjectArraySearchCompleted = true;
-                }
-            }
-        },
-        onError: function(reason) {
-            var newstart = ptr(reason.match(/(0x[0-9a-f]+)/)[1]).add(0x4);
-            var newsize = scanSize - parseInt(newstart.sub(scanStart));
-            this.error = true;
-            scanMemoryForGUObjectArray(newstart, newsize, mempattern);
-        },
-        onComplete: function() {
-            if (!this.error) {
-                GUObjectArraySearchCompleted = true;
-                scanMemoryForGUObjectArray(scanStart, scanSize, mempattern);
-            }
-        }
-    })
-}
-
-function safeScan(pattern, perm, callback) {
-    const mod = Process.findModuleByName("libUE4.so");
-    if (!mod) {
-        if (callback) callback(null);
-        return;
-    }
-
-    // Narrow down ranges based on typical Unreal Engine layouts
-    let ranges = [];
-    const allRanges = mod.enumerateRanges(perm || 'r--');
-
-    if (perm === 'r-x') {
-        // Code pattern search: prioritize executable ranges
-        ranges = allRanges;
-    } else if (perm === 'r--' || !perm) {
-        // String/Pointer search: prioritize data/rodata
-        // We look for sections if available, otherwise use all read ranges
+        let ranges = [];
         try {
-            const sections = mod.enumerateSections();
-            const targets = [".rodata", ".data", ".bss", "__rodata", "__data", "__bss"];
-            sections.forEach(s => {
-                if (targets.includes(s.name)) {
-                    ranges.push({base: s.address, size: s.size});
-                }
-            });
+            ranges = mod.enumerateRanges(perm || 'r-x');
         } catch (e) {}
 
-        if (ranges.length === 0) {
-            ranges = allRanges;
+        if (!ranges || ranges.length === 0) {
+            try {
+                ranges = Process.enumerateRanges(perm || 'r-x').filter(r => 
+                    r.base.compare(mod.base) >= 0 && r.base.compare(mod.base.add(mod.size)) <= 0
+                );
+            } catch (e) {}
         }
-    } else {
-        ranges = allRanges;
-    }
 
-    let scanCount = ranges.length;
-    let found = false;
+        if (!ranges || ranges.length === 0) return resolve(null);
 
-    if (scanCount === 0) {
-        if (callback) callback(null);
-        return;
-    }
+        let resolved = false;
+        let pending = ranges.length;
 
-    ranges.forEach(range => {
-        Memory.scan(range.base, range.size, pattern, {
-            onMatch: function (address, size) {
-                if (!found) {
-                    found = true;
-                    if (callback) callback(address);
-                }
-                return 'stop';
-            },
-            onComplete: function () {
-                scanCount--;
-                if (scanCount === 0 && !found) {
-                    if (callback) callback(null);
-                }
-            },
-            onError: function (reason) {
-                scanCount--;
-                if (scanCount === 0 && !found) {
-                    if (callback) callback(null);
-                }
+        const timer = setTimeout(function() {
+            if (!resolved) {
+                resolved = true;
+                resolve(null);
             }
-        });
+        }, 4000);
+
+        for (const r of ranges) {
+            Memory.scan(r.base, r.size, pattern, {
+                onMatch: function(address, size) {
+                    if (!resolved) {
+                        resolved = true;
+                        clearTimeout(timer);
+                        resolve(address);
+                        return 'stop';
+                    }
+                },
+                onError: function(reason) {
+                    pending--;
+                    if (pending === 0 && !resolved) {
+                        resolved = true;
+                        clearTimeout(timer);
+                        resolve(null);
+                    }
+                },
+                onComplete: function() {
+                    pending--;
+                    if (pending === 0 && !resolved) {
+                        resolved = true;
+                        clearTimeout(timer);
+                        resolve(null);
+                    }
+                }
+            });
+        }
     });
 }
 
-function safeScanPromise(pattern, perm) {
-    return new Promise((resolve) => {
-        safeScan(pattern, perm, (address) => {
-            resolve(address);
-        });
+function safeScanMatchesPromise(pattern, perm, maxMatches) {
+    maxMatches = maxMatches || 25;
+    return new Promise(function(resolve) {
+        const mod = Process.findModuleByName(targetModuleName);
+        if (!mod) return resolve([]);
+
+        let ranges = [];
+        try {
+            ranges = mod.enumerateRanges(perm || 'r-x');
+        } catch (e) {}
+
+        if (!ranges || ranges.length === 0) {
+            try {
+                ranges = Process.enumerateRanges(perm || 'r-x').filter(r => 
+                    r.base.compare(mod.base) >= 0 && r.base.compare(mod.base.add(mod.size)) <= 0
+                );
+            } catch (e) {}
+        }
+
+        if (!ranges || ranges.length === 0) return resolve([]);
+
+        let matches = [];
+        let pending = ranges.length;
+        let done = false;
+
+        const timer = setTimeout(function() {
+            if (!done) {
+                done = true;
+                resolve(matches);
+            }
+        }, 5000);
+
+        for (const r of ranges) {
+            Memory.scan(r.base, r.size, pattern, {
+                onMatch: function(address, size) {
+                    matches.push(address);
+                    if (matches.length >= maxMatches) {
+                        done = true;
+                        clearTimeout(timer);
+                        resolve(matches);
+                        return 'stop';
+                    }
+                },
+                onError: function(reason) {
+                    pending--;
+                    if (pending === 0 && !done) {
+                        done = true;
+                        clearTimeout(timer);
+                        resolve(matches);
+                    }
+                },
+                onComplete: function() {
+                    pending--;
+                    if (pending === 0 && !done) {
+                        done = true;
+                        clearTimeout(timer);
+                        resolve(matches);
+                    }
+                }
+            });
+        }
     });
 }
 
-// Find GName
-async function findGName(moduleName) {
-    var addr = findExportAnywhere("_Zeq12FNameEntryId5EName");
-    if (addr === null) {
-        console.log(`[!] Cannot find GName export. Searching memory...`);
-        var pattern = "?? ?? ?? ?? 08 01 ?? 91 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 08 69 69 b8 1f 01 00 6b e0 17 9f 1a c0 03 5f d6";
-        addr = await safeScanPromise(pattern, 'r-x');
-
-        if (!addr) {
-            pattern = "c8 00 00 37 ?? ?? ?? ?? 00 00 ?? 91";
-            addr = await safeScanPromise(pattern, 'r-x');
-        }
-
-        if (addr) {
-            console.log(`[*] Found GName search function at ${addr}`);
-            let resolved = resolveGlobal(addr);
-            if (resolved) {
-                GName = ptr(resolved);
-                console.log(`[*] Got GName via code resolution: ${GName}`);
-                return true;
+function resolveGlobal(codeAddr) {
+    if (!codeAddr || ptr(codeAddr).isNull()) return null;
+    try {
+        let p = ptr(codeAddr);
+        for (let i = 0; i < 8; i++) {
+            let ins = Instruction.parse(p.add(i * 4));
+            if (ins.mnemonic === 'adrp') {
+                let reg = ins.operands[0] ? ins.operands[0].value : null;
+                let adrpImm = ins.operands.find(op => op.type === 'imm')?.value;
+                if (adrpImm !== undefined && reg) {
+                    for (let j = i + 1; j < i + 6; j++) {
+                        let nextIns = Instruction.parse(p.add(j * 4));
+                        if (nextIns.mnemonic === 'add') {
+                            if (nextIns.operands[1] && nextIns.operands[1].value === reg) {
+                                let addImm = nextIns.operands.find(op => op.type === 'imm')?.value;
+                                if (addImm !== undefined) {
+                                    return ptr(adrpImm).add(ptr(addImm));
+                                }
+                            }
+                        } else if (nextIns.mnemonic === 'ldr') {
+                            let memOp = nextIns.operands.find(op => op.type === 'mem');
+                            if (memOp && memOp.value && memOp.value.base === reg) {
+                                let disp = memOp.value.disp || 0;
+                                let targetAddr = ptr(adrpImm).add(ptr(disp));
+                                let deref = safeReadPointer(targetAddr);
+                                if (!deref.isNull() && deref.compare(ptr(0x10000)) > 0) {
+                                    return deref;
+                                }
+                                return targetAddr;
+                            }
+                        }
+                    }
+                }
             }
         }
-
-        console.log(`[!] Automated GName search failed.`);
-        return false;
-    }
-
-    console.log(`[*] Export found, but skipping Interceptor for stability. Using pattern scan...`);
-    // Fallback to pattern scan even if export exists to be safer
-    var pattern = "c8 00 00 37 ?? ?? ?? ?? 00 00 ?? 91";
-    addr = await safeScanPromise(pattern, 'r-x');
-    if (addr) {
-        let resolved = resolveGlobal(addr);
-        if (resolved) {
-            GName = ptr(resolved);
-            console.log(`[*] Got GName via code resolution (after export match): ${GName}`);
-            return true;
-        }
-    }
-
-    return false;
-}
-
-// Find GUObjectArray
-async function findGUObjectArray(moduleName) {
-    GUObjectArray = findExportAnywhere("GUObjectArray");
-    if (GUObjectArray === null) {
-        console.log(`[!] Cannot find GUObjectArray export. Searching memory...`);
-        var pattern = "e1 ?? 40 b9 e2 ?? 40 b9 e3 ?? 40 39";
-        var addr = await safeScanPromise(pattern, 'r-x');
-        if (addr) {
-            GUObjectArray = resolveGlobal(addr);
-            if (GUObjectArray) {
-                console.log(`[*] Got GUObjectArray via code resolution: ${GUObjectArray}`);
-                return true;
-            }
-        }
-        console.log(`[!] Automated GUObjectArray search failed.`);
-        return false;
-    }
-    return true;
-}
-
-async function searchNone() {
-    console.log("[*] Searching for 'None' name entry...");
-    let noneAddr = await safeScanPromise("4E 6F 6E 65 00", "r--"); // "None\0"
-    if (noneAddr) {
-        console.log("[+] Found 'None' string at " + noneAddr + ". Searching for pointer...");
-        let ptrHex = "";
-        let buf = Memory.alloc(8);
-        buf.writePointer(noneAddr);
-        let b = buf.readByteArray(8);
-        let uint8 = new Uint8Array(b);
-        for (let i = 0; i < uint8.length; i++) ptrHex += uint8[i].toString(16).padStart(2, '0') + " ";
-        let ref = await safeScanPromise(ptrHex.trim(), "r--");
-        if (ref) {
-            console.log("[+] Found pointer to 'None' at " + ref);
-            return ptr(ref);
-        }
-    }
+    } catch (e) {}
     return null;
 }
 
-async function set(moduleName) {
+function verifyGName(candidate) {
+    if (!candidate || ptr(candidate).isNull()) return false;
     try {
-        const mod = Process.findModuleByName(moduleName);
-        if (!mod) {
-            console.log("[!] Module not found: " + moduleName);
-            return;
-        }
-        moduleBase = ptr(mod.base);
-        console.log(`[+] Initializing for ${moduleName} at ${moduleBase} (Size: ${mod.size})`);
+        let p = ptr(candidate);
 
-        appId = "com.Grand.Napal";
-
-        console.log("[*] Searching for UE4 Globals...");
-
-        // 1. Find GUObjectArray (more reliable pattern)
-        let guobject_patterns = [
-            "20 00 80 52 ?? ?? ?? 94", // AllocateObjectPool call
-            "e1 ?? 40 b9 e2 ?? 40 b9 e3 ?? 40 39"
+        let checkPtrs = [
+            p.add(offset_GName_FNamePool).add(offset_FNamePool_Blocks),
+            p.add(offset_FNamePool_Blocks),
+            p
         ];
 
-        for (let p of guobject_patterns) {
-            let addr = await safeScanPromise(p, 'r-x');
-            if (addr) {
-                GUObjectArray = resolveGlobal(addr);
-                if (GUObjectArray) {
-                    GUObjectArray = ptr(GUObjectArray);
-                    console.log("[+] Resolved GUObjectArray: " + GUObjectArray + " (Offset: " + GUObjectArray.sub(moduleBase) + ")");
-                    break;
-                }
-            }
+        let deref = safeReadPointer(p);
+        if (!deref.isNull() && deref.compare(ptr(0x10000)) > 0) {
+            checkPtrs.push(deref.add(offset_GName_FNamePool).add(offset_FNamePool_Blocks));
+            checkPtrs.push(deref.add(offset_FNamePool_Blocks));
+            checkPtrs.push(deref);
         }
 
-        // 2. Find GName
-        let gname_patterns = [
-            "42 79 74 65 50 72 6F 70 65 72 74 79 00", // "ByteProperty"
-            "c8 00 00 37 ?? ?? ?? ?? 00 00 ?? 91"    // operator== code
+        for (let chunk0Ptr of checkPtrs) {
+            if (!isReadable(chunk0Ptr, Process.pointerSize)) continue;
+            let chunk0 = safeReadPointer(chunk0Ptr);
+            if (isRealFNamePoolBlock0(chunk0)) {
+                GNameBlocksBase = chunk0Ptr;
+                return true;
+            }
+        }
+    } catch (e) {
+        return false;
+    }
+    return false;
+}
+
+function verifyGUObjectArray(cand) {
+    if (!cand || ptr(cand).isNull()) return false;
+    try {
+        let p = ptr(cand);
+        let candidates = [
+            p.add(offset_FUObjectArray_TUObjectArray),
+            p
         ];
 
-        for (let p of gname_patterns) {
-            let addr = await safeScanPromise(p, p.startsWith("42") ? "r--" : "r-x");
-            if (addr) {
-                if (p.startsWith("42")) {
-                    console.log("[*] Found 'ByteProperty' at " + addr + ". Searching for all references...");
-
-                    let ptrHex = "";
-                    let buf = Memory.alloc(8);
-                    buf.writePointer(addr);
-                    let b = buf.readByteArray(8);
-                    let uint8 = new Uint8Array(b);
-                    for (let i = 0; i < uint8.length; i++) {
-                        ptrHex += uint8[i].toString(16).padStart(2, '0') + " ";
-                    }
-                    ptrHex = ptrHex.trim();
-
-                    console.log("[*] Searching for pointer pattern: " + ptrHex);
-                    let ref = await safeScanPromise(ptrHex, "r--");
-                    if (ref) {
-                        GName = ref.sub(ptr(offset_GName_FNamePool));
-                        console.log("[+] Found GName via direct pointer reference at " + ref);
-                    }
-                } else {
-                    GName = resolveGlobal(addr);
-                }
-                if (GName) {
-                    GName = ptr(GName);
-                    console.log("[+] Resolved GName: " + GName + " (Offset: " + GName.sub(moduleBase) + ")");
-                    break;
-                }
-            }
+        let deref = safeReadPointer(p);
+        if (!deref.isNull() && deref.compare(ptr(0x10000)) > 0) {
+            candidates.push(deref.add(offset_FUObjectArray_TUObjectArray));
+            candidates.push(deref);
         }
 
-        if (!GName || !GUObjectArray) {
-            console.log("[!] Fast resolution incomplete. Trying heuristic offsets...");
-            if (GUObjectArray && !GName) {
-                // Try searching for 'None'
-                let noneRef = await searchNone();
-                if (noneRef) {
-                     GName = noneRef.sub(ptr(offset_GName_FNamePool)).sub(ptr(offset_FNamePool_Blocks));
-                     console.log("[+] Found GName candidate via 'None' search: " + GName);
-                }
+        for (let tuArray of candidates) {
+            if (!isReadable(tuArray, 32)) continue;
 
-                if (!GName) {
-                    let common_offsets = [-0x20, 0x20, -0x38, 0x38, -0x40, 0x40, -0x30, 0x30, -0x10, 0x10, -0x48, 0x48];
-                    for (let off of common_offsets) {
-                        let candidate = GUObjectArray.add(ptr(off));
+            let chunkArr = safeReadPointer(tuArray);
+            if (chunkArr.isNull() || chunkArr.compare(ptr(0x10000)) < 0) continue;
+            if (!isReadable(chunkArr, Process.pointerSize)) continue;
+
+            let chunk0 = safeReadPointer(chunkArr);
+            if (chunk0.isNull() || chunk0.compare(ptr(0x10000)) < 0) continue;
+            if (!isReadable(chunk0, 0x100)) continue;
+
+            let numElements = safeReadU32(tuArray.add(offset_TUObjectArray_NumElements));
+            if (numElements < 50 || numElements > 3000000) continue;
+
+            let validUObjs = 0;
+            let nameMatches = 0;
+            for (let i = 1; i <= 20; i++) {
+                let item = chunk0.add(i * FUObjectItemSize);
+                let uobj = safeReadPointer(item);
+                if (!uobj.isNull() && uobj.compare(ptr(0x10000)) > 0 && isReadable(uobj, 32)) {
+                    validUObjs++;
+                    if (GName) {
                         try {
-                            let blocksPtr = safeReadPointer(candidate.add(ptr(offset_GName_FNamePool)));
-                            if (!blocksPtr.isNull() && blocksPtr.compare(moduleBase) > 0 && blocksPtr.compare(moduleBase.add(mod.size)) < 0) {
-                                 let nameEntry = safeReadPointer(blocksPtr);
-                                 if (!nameEntry.isNull() && nameEntry.compare(moduleBase) > 0) {
-                                     GName = candidate;
-                                     console.log("[+] Heuristic: Found GName candidate at " + GName + " (Offset: " + off + ")");
-                                     break;
-                                 }
+                            let nid = safeReadU32(uobj.add(offset_UObject_FNameIndex));
+                            let name = getFNameFromID(nid);
+                            if (name && name !== 'None' && name !== 'widestr' && name.length >= 3) {
+                                nameMatches++;
                             }
                         } catch (e) {}
                     }
                 }
             }
-            if (!GUObjectArray) await findGUObjectArray(moduleName);
-            if (!GName) await findGName(moduleName);
+
+            if (nameMatches >= 2) return true;
+            if (validUObjs >= 4 && numElements >= 50) return true;
         }
-
-        setOffset(appId);
-
-        console.log(`\n[*] Final Config: GUObjectArray: ${GUObjectArray}, GName: ${GName}`);
-
-        // Safe check
-        if (GName && isReadable(GName.add(ptr(offset_GName_FNamePool)), 8)) {
-             console.log("[+] GName seems valid (readable).");
-        } else if (GName) {
-             console.log("[!] WARNING: GName is set but not readable at expected pool offset.");
-        }
-
-        console.log("[+] Initialization complete. Commands: dumpSdk(), dumpObjects(), dumpActor()");
-    } catch (err) {
-        console.log("[!!!] ERROR IN set(): " + err.stack);
+        return false;
+    } catch (e) {
+        return false;
     }
 }
 
-// Start script manually using startDump()
-async function startDump() {
-    bypassExit();
-    waitForModule("libUE4.so", async (mod) => {
-        console.log("[*] libUE4.so loaded. Starting in 5s...");
-        setTimeout(async () => {
-            await set("libUE4.so");
-        }, 5000);
-    });
+async function findGNameAndGUObjectArrayDynamically(mod) {
+    emitStatus("DYNAMIC", "Scanning BSS and writable memory for GNames and GUObjectArray (handling target update)...");
+
+    let rwRanges = [];
+    try {
+        const searchBase = mod.base;
+        const searchEnd = mod.base.add(mod.size + 0x20000000); // 512MB search window
+
+        rwRanges = Process.enumerateRanges('rw-').filter(function(r) {
+            return r.base.compare(searchBase) >= 0 && r.base.compare(searchEnd) < 0;
+        });
+    } catch(e) {}
+
+    if (!rwRanges || rwRanges.length === 0) {
+        try {
+            rwRanges = mod.enumerateRanges('rw-');
+        } catch(e) {}
+    }
+
+    if (!rwRanges || rwRanges.length === 0) {
+        emitStatus("WARN", "No writable ranges found for dynamic resolution.");
+        return;
+    }
+
+    let sliceCount = 0;
+    for (const range of rwRanges) {
+        if (GName && GUObjectArray) break;
+
+        const limit = range.base.add(range.size - 32);
+        for (let curr = range.base; curr.compare(limit) < 0; curr = curr.add(Process.pointerSize)) {
+            sliceCount++;
+            if (sliceCount % 16384 === 0) {
+                await new Promise(r => setTimeout(r, 0));
+            }
+
+            // 1. Resolve GUObjectArray TUObjectArray signature
+            if (!GUObjectArray) {
+                try {
+                    let maxElements = curr.add(16).readU32();
+                    let numElements = curr.add(20).readU32();
+                    let maxChunks = curr.add(24).readU32();
+                    let numChunks = curr.add(28).readU32();
+
+                    if (maxElements >= 32768 && maxElements <= 16777216 &&
+                        numElements > 50 && numElements <= maxElements &&
+                        maxChunks > 0 && maxChunks <= 512 &&
+                        numChunks > 0 && numChunks <= maxChunks) {
+
+                        let objectsPtr = safeReadPointer(curr);
+                        if (!objectsPtr.isNull() && objectsPtr.compare(ptr(0x10000)) > 0 && isReadable(objectsPtr, Process.pointerSize)) {
+                            let chunk0 = safeReadPointer(objectsPtr);
+                            if (!chunk0.isNull() && chunk0.compare(ptr(0x10000)) > 0 && isReadable(chunk0, 0x100)) {
+                                let validItems = 0;
+                                for (let k = 1; k <= 15; k++) {
+                                    let itemObj = safeReadPointer(chunk0.add(k * FUObjectItemSize));
+                                    if (!itemObj.isNull() && itemObj.compare(ptr(0x10000)) > 0 && isReadable(itemObj, 32)) {
+                                        validItems++;
+                                    }
+                                }
+                                if (validItems >= 3) {
+                                    let cand = curr.sub(offset_FUObjectArray_TUObjectArray);
+                                    if (verifyGUObjectArray(cand)) {
+                                        GUObjectArray = cand;
+                                    } else {
+                                        GUObjectArray = curr;
+                                        offset_FUObjectArray_TUObjectArray = 0;
+                                    }
+                                    emitStatus("FOUND_GLOBAL", `Dynamically resolved GUObjectArray at ${GUObjectArray} (Offset: ${GUObjectArray.sub(moduleBase)})`);
+                                }
+                            }
+                        }
+                    }
+                } catch(e) {}
+            }
+
+            // 2. Resolve GNames FNamePool Blocks[0] signature strictly (prevents .rodata / PhysX false positives)
+            if (!GName) {
+                try {
+                    let block0 = safeReadPointer(curr);
+                    if (isRealFNamePoolBlock0(block0)) {
+                        GNameBlocksBase = curr;
+                        let cand = curr.sub(offset_FNamePool_Blocks).sub(offset_GName_FNamePool);
+                        if (verifyGName(cand)) {
+                            GName = cand;
+                        } else {
+                            let directCand = curr.sub(offset_FNamePool_Blocks);
+                            if (verifyGName(directCand)) {
+                                GName = directCand;
+                                offset_GName_FNamePool = 0;
+                            } else {
+                                GName = curr;
+                                offset_GName_FNamePool = 0;
+                                offset_FNamePool_Blocks = 0;
+                            }
+                        }
+                        emitStatus("FOUND_GLOBAL", `Dynamically resolved verified GNamePool at ${GName} (Blocks: ${GNameBlocksBase}, Offset: ${GName.sub(moduleBase)})`);
+                    }
+                } catch(e) {}
+            }
+        }
+    }
 }
+
+async function searchNone() {
+    try {
+        let noneHex = "4E 6F 6E 65 00"; // "None\0"
+        let noneAddr = await safeScanPromise(noneHex, "r--");
+        if (noneAddr) {
+            let buf = Memory.alloc(Process.pointerSize);
+            buf.writePointer(noneAddr);
+            let b = buf.readByteArray(Process.pointerSize);
+            let uint8 = new Uint8Array(b);
+            let ptrHex = "";
+            for (let i = 0; i < uint8.length; i++) {
+                ptrHex += uint8[i].toString(16).padStart(2, '0') + " ";
+            }
+            let ref = await safeScanPromise(ptrHex.trim(), "r--");
+            if (ref) return ptr(ref);
+        }
+    } catch (e) {}
+    return null;
+}
+
+// ============================================================================
+// 10. ENGINE INITIALIZER & GLOBAL RESOLUTION
+// ============================================================================
+async function initializeUE4Globals(modName) {
+    targetModuleName = modName;
+    const mod = Process.findModuleByName(modName);
+    if (!mod) {
+        emitStatus("ERROR", "Target module not found: " + modName);
+        return false;
+    }
+    moduleBase = ptr(mod.base);
+    moduleSize = mod.size;
+
+    setOffset(appId);
+
+    // 0. Instant direct resolution via verified target offsets (0ms, 0% CPU, no ANR)
+    if (known_GName_Offset && !GName) {
+        let cand = moduleBase.add(known_GName_Offset);
+        if (verifyGName(cand)) {
+            GName = cand;
+            emitStatus("FOUND_GLOBAL", `Resolved GName via target offset at ${GName} (Offset: ${GName.sub(moduleBase)})`);
+        }
+    }
+
+    if (known_GUObjectArray_Offset && !GUObjectArray) {
+        let cand = moduleBase.add(known_GUObjectArray_Offset);
+        if (verifyGUObjectArray(cand)) {
+            GUObjectArray = cand;
+            emitStatus("FOUND_GLOBAL", `Resolved GUObjectArray via target offset at ${GUObjectArray} (Offset: ${GUObjectArray.sub(moduleBase)})`);
+        }
+    }
+
+    if (GName && GUObjectArray) {
+        return true;
+    }
+
+    emitStatus("ANALYZING", `Scanning ${modName} memory (Base: ${moduleBase}, Size: ${(moduleSize / 1024 / 1024).toFixed(1)} MB)...`);
+
+    // 1. Dynamic In-Memory BSS Scanner for GName and GUObjectArray (works across any app update!)
+    await findGNameAndGUObjectArrayDynamically(mod);
+
+    if (GName && GUObjectArray) {
+        emitStatus("READY", `Dynamic resolution successful! GName: ${GName.sub(moduleBase)}, GUObjectArray: ${GUObjectArray.sub(moduleBase)}`);
+        return true;
+    }
+
+    // 2. Fallback: ARM64 code pattern scan
+    if (!GName) {
+        let gname_patterns = [
+            "c8 00 00 37 ?? ?? ?? ?? 00 00 ?? 91",
+            "42 79 74 65 50 72 6F 70 65 72 74 79 00"
+        ];
+
+        for (let p of gname_patterns) {
+            let matches = await safeScanMatchesPromise(p, p.startsWith("42") ? "r--" : "r-x", 15);
+            for (let addr of matches) {
+                if (p.startsWith("42")) {
+                    let buf = Memory.alloc(Process.pointerSize);
+                    buf.writePointer(addr);
+                    let b = buf.readByteArray(Process.pointerSize);
+                    let uint8 = new Uint8Array(b);
+                    let ptrHex = "";
+                    for (let i = 0; i < uint8.length; i++) {
+                        ptrHex += uint8[i].toString(16).padStart(2, '0') + " ";
+                    }
+                    let ref = await safeScanPromise(ptrHex.trim(), "r--");
+                    if (ref) {
+                        let cand = ptr(ref).sub(ptr(offset_GName_FNamePool));
+                        if (verifyGName(cand)) {
+                            GName = cand;
+                            emitStatus("FOUND_GLOBAL", `Resolved GName via pointer ref at ${GName}`);
+                            break;
+                        }
+                    }
+                } else {
+                    let cand = resolveGlobal(addr);
+                    if (cand && verifyGName(cand)) {
+                        GName = cand;
+                        emitStatus("FOUND_GLOBAL", `Resolved GName at ${GName} (Offset: ${GName.sub(moduleBase)})`);
+                        break;
+                    }
+                }
+            }
+            if (GName) break;
+        }
+    }
+
+    if (!GName) {
+        let noneRef = await searchNone();
+        if (noneRef) {
+            let cand = noneRef.sub(ptr(offset_GName_FNamePool)).sub(ptr(offset_FNamePool_Blocks));
+            if (verifyGName(cand)) {
+                GName = cand;
+                emitStatus("FOUND_GLOBAL", `Resolved GName via None search at ${GName}`);
+            }
+        }
+    }
+
+    if (!GUObjectArray) {
+        let guobject_patterns = [
+            "20 00 80 52 ?? ?? ?? 94",
+            "e1 ?? 40 b9 e2 ?? 40 b9 e3 ?? 40 39",
+            "08 00 80 52 ?? ?? ?? 94"
+        ];
+
+        for (let p of guobject_patterns) {
+            let matches = await safeScanMatchesPromise(p, 'r-x', 20);
+            for (let addr of matches) {
+                let cand = resolveGlobal(addr);
+                if (cand && verifyGUObjectArray(cand)) {
+                    GUObjectArray = cand;
+                    emitStatus("FOUND_GLOBAL", `Resolved GUObjectArray at ${GUObjectArray} (Offset: ${GUObjectArray.sub(moduleBase)})`);
+                    break;
+                }
+            }
+            if (GUObjectArray) break;
+        }
+    }
+
+    if (!GUObjectArray || !GName) {
+        emitStatus("ERROR", `Failed to locate GUObjectArray (${GUObjectArray}) or GName (${GName})`);
+        return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 11. UNIVERSAL METADATA EXTRACTION & STREAMING ENGINE
+// ============================================================================
+class UniversalUE4Dumper {
+    constructor() {
+        this.outFile = new NativeFileWriter(appId);
+        this.totalClasses = 0;
+        this.isFirstInFile = true;
+    }
+
+    extractClassMetadata(clazz) {
+        if (!UObject.isValid(clazz)) return null;
+
+        const className = UObject.getName(clazz);
+        if (className === "None" || className.indexOf("/Game/") > -1 || className.indexOf("_png") > -1 || !className) {
+            return null;
+        }
+
+        const fullPath = UStruct.getStructClassPath(clazz);
+        const superClass = UStruct.getSuperClass(clazz);
+        const superName = UObject.isValid(superClass) ? UObject.getName(superClass) : "";
+
+        const methods = [];
+        const fields = [];
+
+        function isPropValid(p) {
+            if (!p || ptr(p).isNull() || ptr(p).compare(ptr(0x1000)) <= 0) return false;
+            return isBeforeUE425 ? UObject.isValid(p) : FField.isValid(p);
+        }
+
+        // Extract Properties / Fields
+        let childProp = isBeforeUE425 ? UStruct.getChildren(clazz) : UStruct.getChildProperties(clazz);
+        let propDepth = 0;
+        while (isPropValid(childProp) && propDepth < 1000) {
+            propDepth++;
+            try {
+                let pName = isBeforeUE425 ? UObject.getName(childProp) : FField.getName(childProp);
+                let pClass = isBeforeUE425 ? UObject.getClassName(childProp) : FField.getClassName(childProp);
+
+                if (pClass && !pClass.startsWith("Function") && pClass !== "DelegateFunction") {
+                    let pType = resolveProp(childProp);
+                    let pOffset = UProperty.getOffset(childProp);
+                    let pSize = UProperty.getElementSize(childProp);
+
+                    fields.push({
+                        name: pName,
+                        type: pType,
+                        offset: "0x" + pOffset.toString(16).toUpperCase(),
+                        size: pSize
+                    });
+                }
+            } catch (e) {}
+            childProp = isBeforeUE425 ? UField.getNext(childProp) : FField.getNext(childProp);
+        }
+
+        // Extract Functions / Methods
+        let childFunc = isBeforeUE425 ? UStruct.getChildren(clazz) : UStruct.getChildren(clazz);
+        let funcDepth = 0;
+        while (UObject.isValid(childFunc) && funcDepth < 500) {
+            funcDepth++;
+            try {
+                let fClass = UObject.getClassName(childFunc);
+                if (fClass && (fClass.startsWith("Function") || fClass === "DelegateFunction")) {
+                    let fName = UObject.getName(childFunc);
+                    let fFlags = UFunction.getFunctionFlags(childFunc);
+                    let funcAddr = UFunction.getFunc(childFunc);
+
+                    let flagsList = [];
+                    for (let mapping of funcFlags) {
+                        if ((fFlags & mapping.flag) === mapping.flag) {
+                            flagsList.push(mapping.name);
+                        }
+                    }
+
+                    // Extract parameters & return value
+                    let params = [];
+                    let returnType = "void";
+                    let funcParam = isBeforeUE425 ? UStruct.getChildren(childFunc) : UStruct.getChildProperties(childFunc);
+                    let pIdx = 0;
+                    while (isPropValid(funcParam) && pIdx < 30) {
+                        pIdx++;
+                        let pFlags = UProperty.getPropertyFlags(funcParam);
+                        let pTypeStr = resolveProp(funcParam);
+                        let paramName = isBeforeUE425 ? UObject.getName(funcParam) : FField.getName(funcParam);
+
+                        if ((pFlags & 0x0000000000000400) !== 0) {
+                            returnType = pTypeStr;
+                        } else {
+                            params.push(`${pTypeStr} ${paramName}`);
+                        }
+                        funcParam = isBeforeUE425 ? UField.getNext(funcParam) : FField.getNext(funcParam);
+                    }
+
+                    let rvaOffset = "0x0";
+                    let vaPointer = "0x0";
+                    if (funcAddr && !funcAddr.isNull()) {
+                        vaPointer = funcAddr.toString();
+                        if (moduleBase && funcAddr.compare(moduleBase) > 0) {
+                            rvaOffset = "0x" + funcAddr.sub(moduleBase).toString(16).toUpperCase();
+                        }
+                    }
+
+                    methods.push({
+                        name: fName,
+                        returnType: returnType,
+                        paramCount: params.length,
+                        params: params,
+                        offset: rvaOffset,
+                        pointer: vaPointer,
+                        flags: flagsList.join("|")
+                    });
+                }
+            } catch (e) {}
+            childFunc = UField.getNext(childFunc);
+        }
+
+        // Package / Namespace detection
+        let outerObj = safeReadPointer(ptr(clazz).add(offset_UObject_OuterPrivate));
+        let namespaceStr = UObject.isValid(outerObj) ? UObject.getName(outerObj) : "UnrealEngine";
+
+        return {
+            name: className,
+            namespace: namespaceStr,
+            fullName: fullPath,
+            assembly: "libUE4.so",
+            parent: superName,
+            isEnum: false,
+            isValueType: false,
+            isInterface: false,
+            size: 0,
+            methods: methods,
+            fields: fields,
+            properties: []
+        };
+    }
+
+    startDump() {
+        emitStatus("EXTRACTING", "Reading ObjectCount from GUObjectArray...");
+
+        let TUObjectArray = GUObjectArray.add(offset_FUObjectArray_TUObjectArray);
+        let chunkArray = safeReadPointer(TUObjectArray);
+        if (chunkArray.isNull() || chunkArray.compare(ptr(0x10000)) < 0) {
+            TUObjectArray = GUObjectArray;
+            chunkArray = safeReadPointer(TUObjectArray);
+        }
+        if (chunkArray.isNull() || chunkArray.compare(ptr(0x10000)) < 0) {
+            emitStatus("ERROR", "TUObjectArray chunk array is null or invalid");
+            return;
+        }
+
+        const objectCount = safeReadU32(TUObjectArray.add(offset_TUObjectArray_NumElements));
+        emitStatus("PROGRESS", "Total UE4 UObjects in pool: " + objectCount);
+
+        if (this.outFile && this.outFile.fd >= 0) {
+            this.outFile.write("[\n");
+        }
+
+        const batchSize = 120;
+        let currentIdx = 0;
+        const self = this;
+
+        function processChunk() {
+            try {
+                const chunkBatch = [];
+                const endIdx = Math.min(currentIdx + batchSize, objectCount);
+
+                for (let i = currentIdx; i < endIdx; i++) {
+                    const uobj = getUObjectBaseObjectFromId(i);
+                    if (!UObject.isValid(uobj)) continue;
+
+                    const clazz = UObject.getClass(uobj);
+                    if (!UObject.isValid(clazz)) continue;
+
+                    const className = UObject.getName(clazz);
+                    if (dumpedClassNames.has(className)) continue;
+                    dumpedClassNames.add(className);
+
+                    const classObj = self.extractClassMetadata(clazz);
+                    if (classObj) {
+                        chunkBatch.push(classObj);
+                        self.totalClasses++;
+
+                        if (self.outFile && self.outFile.fd >= 0) {
+                            try {
+                                const chunk = (self.isFirstInFile ? "" : ",\n") + JSON.stringify(classObj);
+                                self.outFile.write(chunk);
+                                self.isFirstInFile = false;
+                            } catch (e) {}
+                        }
+                    }
+                }
+
+                if (chunkBatch.length > 0) {
+                    try {
+                        send({
+                            type: "UE4_RPC_STREAM_BATCH",
+                            classes: chunkBatch
+                        });
+                    } catch (e) {}
+                }
+
+                currentIdx = endIdx;
+                if (currentIdx < objectCount) {
+                    if (currentIdx % 1200 === 0 || currentIdx >= objectCount - batchSize) {
+                        emitStatus("PROGRESS", `Parsed ${currentIdx}/${objectCount} objects (${self.totalClasses} classes)...`);
+                    }
+                    setTimeout(processChunk, 1);
+                } else {
+                    if (self.outFile && self.outFile.fd >= 0) {
+                        self.outFile.write("\n]\n");
+                        self.outFile.close();
+                    }
+                    NativeFileWriter.writeDoneFlag(appId, self.totalClasses);
+                    try {
+                        send({
+                            type: "UE4_RPC_STREAM_COMPLETE",
+                            totalClasses: self.totalClasses
+                        });
+                    } catch (e) {}
+                    emitStatus("COMPLETED", `UE4 Dump finished! Total Classes: ${self.totalClasses} (Saved to ${self.outFile.filePath || "RPC stream"})`);
+                }
+            } catch (err) {
+                if (self.outFile && self.outFile.fd >= 0) {
+                    try {
+                        self.outFile.write("\n]\n");
+                        self.outFile.close();
+                    } catch (e) {}
+                }
+                NativeFileWriter.writeDoneFlag(appId, self.totalClasses);
+                emitStatus("ERROR", "Exception during UE4 dump: " + err);
+            }
+        }
+
+        processChunk();
+    }
+}
+
+// ============================================================================
+// 12. RUNNER & AUTOMATIC INJECTION ORCHESTRATION
+// ============================================================================
+function findUE4Module() {
+    const commonModules = [
+        "libUE4.so", "libUnreal.so", "libShadowTrackerExtra.so",
+        "libgcloud.so", "libApex.so", "libanogs.so"
+    ];
+    for (let name of commonModules) {
+        let m = Process.findModuleByName(name);
+        if (m) return m;
+    }
+    // Search all loaded modules
+    const mods = Process.enumerateModules();
+    for (let m of mods) {
+        const lower = m.name.toLowerCase();
+        if (lower.includes("ue4") || lower.includes("unreal")) {
+            return m;
+        }
+    }
+    return null;
+}
+
+function start() {
+    let triggered = false;
+    let pollTimer = null;
+
+    const delaySec = (typeof INJECTION_DELAY_SEC !== 'undefined') ? Number(INJECTION_DELAY_SEC) : 0;
+    if (delaySec > 0) {
+        emitStatus("WAITING_DELAY", "Waiting " + delaySec + " seconds before starting injection...");
+    }
+
+    setTimeout(function() {
+        async function launchDumper(mod) {
+            if (triggered) return;
+            triggered = true;
+            if (pollTimer) clearInterval(pollTimer);
+
+            emitStatus("INITIALIZING", `Found UE4 module ${mod.name} at ${mod.base}. Initializing...`);
+
+            const ok = await initializeUE4Globals(mod.name);
+            if (ok) {
+                emitStatus("READY", "UE4 Globals verified. Launching streaming dumper...");
+                setTimeout(function() {
+                    const dumper = new UniversalUE4Dumper();
+                    dumper.startDump();
+                }, 500);
+            }
+        }
+
+        const targetMod = findUE4Module();
+        if (targetMod) {
+            launchDumper(targetMod);
+        } else {
+            emitStatus("WAITING", "Waiting for Unreal Engine module (libUE4.so)...");
+
+            pollTimer = setInterval(function() {
+                const m = findUE4Module();
+                if (m) {
+                    launchDumper(m);
+                }
+            }, 1000);
+
+            // Also hook dlopen to catch early module loading
+            const dlopenSymbols = ["dlopen", "android_dlopen_ext", "__loader_dlopen"];
+            for (let i = 0; i < dlopenSymbols.length; i++) {
+                const sym = dlopenSymbols[i];
+                let ptr = null;
+                try {
+                    ptr = Module.findExportByName("libc.so", sym) || Module.findExportByName("libdl.so", sym) || Module.findExportByName(null, sym);
+                } catch(e) {}
+                if (ptr) {
+                    try {
+                        Interceptor.attach(ptr, {
+                            onEnter: function (args) {
+                                try {
+                                    this.path = args[0].readUtf8String();
+                                } catch (e) {
+                                    this.path = null;
+                                }
+                            },
+                            onLeave: function () {
+                                if (this.path && (this.path.indexOf("UE4") !== -1 || this.path.indexOf("Unreal") !== -1)) {
+                                    let m = findUE4Module();
+                                    if (m) launchDumper(m);
+                                }
+                            }
+                        });
+                    } catch (e) {}
+                }
+            }
+        }
+    }, delaySec * 1000);
+}
+
+// Auto-start upon script injection
+setImmediate(function() {
+    start();
+});

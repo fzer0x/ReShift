@@ -2,11 +2,48 @@ package ox.fzer0x.snakeloader
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
+import com.google.gson.Gson
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import ox.fzer0x.snakeloader.ai.LlmPowerConfig
 import ox.fzer0x.snakeloader.security.EncryptionManager
 
 class SettingsManager(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("reshift_settings", Context.MODE_PRIVATE)
-    private val encryptionAvailable = EncryptionManager.isAvailable()
+    private val encryptionAvailable: Boolean
+        get() = EncryptionManager.isAvailable()
+
+    private val _beginnerModeFlow = MutableStateFlow(prefs.getBoolean("is_beginner_mode", true))
+    val beginnerModeFlow: StateFlow<Boolean> = _beginnerModeFlow.asStateFlow()
+
+    var isBeginnerMode: Boolean
+        get() = _beginnerModeFlow.value
+        set(value) {
+            prefs.edit().putBoolean("is_beginner_mode", value).apply()
+            _beginnerModeFlow.value = value
+        }
+
+    private val _onboardingCompletedFlow = MutableStateFlow(prefs.getBoolean("is_onboarding_completed", false))
+    val onboardingCompletedFlow: StateFlow<Boolean> = _onboardingCompletedFlow.asStateFlow()
+
+    var isOnboardingCompleted: Boolean
+        get() = _onboardingCompletedFlow.value
+        set(value) {
+            prefs.edit().putBoolean("is_onboarding_completed", value).apply()
+            _onboardingCompletedFlow.value = value
+        }
+
+    private fun safeEncrypt(value: String): String? {
+        if (!encryptionAvailable) return null
+        return try {
+            EncryptionManager.encrypt(value)
+        } catch (e: SecurityException) {
+            Log.e("SettingsManager", "Encryption failed; refusing plaintext storage", e)
+            null
+        }
+    }
 
     var isOverlayEnabled: Boolean
         get() = prefs.getBoolean("is_overlay_enabled", false)
@@ -36,14 +73,13 @@ class SettingsManager(context: Context) {
         get() {
             if (prefs.contains("stealth_mode_enabled") && !prefs.contains("stealth_mode_enabled_encrypted")) {
                 val oldBoolean = prefs.getBoolean("stealth_mode_enabled", false)
-                if (encryptionAvailable) {
-                    val encrypted = EncryptionManager.encryptBoolean(oldBoolean)
+                val encrypted = safeEncrypt(oldBoolean.toString())
+                if (encrypted != null) {
                     prefs.edit().putString("stealth_mode_enabled_encrypted", encrypted).remove("stealth_mode_enabled").apply()
-                    return oldBoolean
                 }
                 return oldBoolean
             }
-            
+
             val encrypted = prefs.getString("stealth_mode_enabled_encrypted", null)
             return if (encrypted != null && encryptionAvailable) {
                 EncryptionManager.decryptBoolean(encrypted)
@@ -52,12 +88,12 @@ class SettingsManager(context: Context) {
             }
         }
         set(value) {
-            val encrypted = if (encryptionAvailable) {
-                EncryptionManager.encryptBoolean(value)
+            val encrypted = safeEncrypt(value.toString())
+            if (encrypted != null) {
+                prefs.edit().putString("stealth_mode_enabled_encrypted", encrypted).remove("stealth_mode_enabled").apply()
             } else {
-                value.toString()
+                prefs.edit().putBoolean("stealth_mode_enabled", value).apply()
             }
-            prefs.edit().putString("stealth_mode_enabled_encrypted", encrypted).remove("stealth_mode_enabled").apply()
         }
 
     var randomizedBinaryName: String
@@ -82,17 +118,18 @@ class SettingsManager(context: Context) {
 
         if (prefs.contains(key) && !prefs.contains(encryptedKey)) {
             val oldString = prefs.getString(key, "") ?: ""
-            if (encryptionAvailable && oldString.isNotEmpty()) {
-                val encrypted = EncryptionManager.encrypt(oldString)
-                prefs.edit().putString(encryptedKey, encrypted).remove(key).apply()
-                return oldString
+            if (oldString.isNotEmpty()) {
+                val encrypted = safeEncrypt(oldString)
+                if (encrypted != null) {
+                    prefs.edit().putString(encryptedKey, encrypted).remove(key).apply()
+                }
             }
             return oldString
         }
-        
+
         val encrypted = prefs.getString(encryptedKey, null)
         return if (encrypted != null && encryptionAvailable) {
-            EncryptionManager.decrypt(encrypted)
+            EncryptionManager.decryptOrNull(encrypted) ?: prefs.getString(key, "") ?: ""
         } else {
             prefs.getString(key, "") ?: ""
         }
@@ -101,27 +138,28 @@ class SettingsManager(context: Context) {
     private fun setBinaryNameForType(type: String, value: String) {
         val key = if (type == "default") "randomized_binary_name" else "randomized_${type}_name"
         val encryptedKey = "${key}_encrypted"
-        
-        val encrypted = if (encryptionAvailable) {
-            EncryptionManager.encrypt(value)
+
+        val encrypted = safeEncrypt(value)
+        if (encrypted != null) {
+            prefs.edit().putString(encryptedKey, encrypted).remove(key).apply()
         } else {
-            value
+            prefs.edit().putString(key, value).apply()
         }
-        prefs.edit().putString(encryptedKey, encrypted).remove(key).apply()
     }
 
     var randomizedPort: Int
         get() {
             if (prefs.contains("randomized_port") && !prefs.contains("randomized_port_encrypted")) {
                 val oldInt = prefs.getInt("randomized_port", 0)
-                if (encryptionAvailable && oldInt != 0) {
-                    val encrypted = EncryptionManager.encryptInt(oldInt)
-                    prefs.edit().putString("randomized_port_encrypted", encrypted).remove("randomized_port").apply()
-                    return oldInt
+                if (oldInt != 0) {
+                    val encrypted = safeEncrypt(oldInt.toString())
+                    if (encrypted != null) {
+                        prefs.edit().putString("randomized_port_encrypted", encrypted).remove("randomized_port").apply()
+                    }
                 }
                 return oldInt
             }
-            
+
             val encrypted = prefs.getString("randomized_port_encrypted", null)
             return if (encrypted != null && encryptionAvailable) {
                 EncryptionManager.decryptInt(encrypted)
@@ -130,26 +168,43 @@ class SettingsManager(context: Context) {
             }
         }
         set(value) {
-            val encrypted = if (encryptionAvailable) {
-                EncryptionManager.encryptInt(value)
+            val encrypted = safeEncrypt(value.toString())
+            if (encrypted != null) {
+                prefs.edit().putString("randomized_port_encrypted", encrypted).remove("randomized_port").apply()
             } else {
-                value.toString()
+                prefs.edit().putInt("randomized_port", value).apply()
             }
-            prefs.edit().putString("randomized_port_encrypted", encrypted).remove("randomized_port").apply()
+        }
+
+    var randomizedRpcPort: Int
+        get() {
+            val encrypted = prefs.getString("randomized_rpc_port_encrypted", null)
+            return if (encrypted != null && encryptionAvailable) {
+                EncryptionManager.decryptInt(encrypted)
+            } else {
+                prefs.getInt("randomized_rpc_port", 0)
+            }
+        }
+        set(value) {
+            val encrypted = safeEncrypt(value.toString())
+            if (encrypted != null) {
+                prefs.edit().putString("randomized_rpc_port_encrypted", encrypted).remove("randomized_rpc_port").apply()
+            } else {
+                prefs.edit().putInt("randomized_rpc_port", value).apply()
+            }
         }
 
     var isIconHidden: Boolean
         get() {
             if (prefs.contains("icon_hidden") && !prefs.contains("icon_hidden_encrypted")) {
                 val oldBoolean = prefs.getBoolean("icon_hidden", false)
-                if (encryptionAvailable) {
-                    val encrypted = EncryptionManager.encryptBoolean(oldBoolean)
+                val encrypted = safeEncrypt(oldBoolean.toString())
+                if (encrypted != null) {
                     prefs.edit().putString("icon_hidden_encrypted", encrypted).remove("icon_hidden").apply()
-                    return oldBoolean
                 }
                 return oldBoolean
             }
-            
+
             val encrypted = prefs.getString("icon_hidden_encrypted", null)
             return if (encrypted != null && encryptionAvailable) {
                 EncryptionManager.decryptBoolean(encrypted)
@@ -158,12 +213,12 @@ class SettingsManager(context: Context) {
             }
         }
         set(value) {
-            val encrypted = if (encryptionAvailable) {
-                EncryptionManager.encryptBoolean(value)
+            val encrypted = safeEncrypt(value.toString())
+            if (encrypted != null) {
+                prefs.edit().putString("icon_hidden_encrypted", encrypted).remove("icon_hidden").apply()
             } else {
-                value.toString()
+                prefs.edit().putBoolean("icon_hidden", value).apply()
             }
-            prefs.edit().putString("icon_hidden_encrypted", encrypted).remove("icon_hidden").apply()
         }
 
     var useExceptorOff: Boolean
@@ -182,6 +237,14 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean("use_debug_log", false)
         set(value) = prefs.edit().putBoolean("use_debug_log", value).apply()
 
+    var useUnixAbstractRpc: Boolean
+        get() = prefs.getBoolean("use_unix_abstract_rpc", true)
+        set(value) = prefs.edit().putBoolean("use_unix_abstract_rpc", value).apply()
+
+    var rpcAbstractSocketName: String
+        get() = prefs.getString("rpc_abstract_socket_name", "") ?: ""
+        set(value) = prefs.edit().putString("rpc_abstract_socket_name", value).apply()
+
     var isZygiskEnabled: Boolean
         get() {
             val encrypted = prefs.getString("zygisk_enabled_encrypted", null)
@@ -192,12 +255,12 @@ class SettingsManager(context: Context) {
             }
         }
         set(value) {
-            val encrypted = if (encryptionAvailable) {
-                EncryptionManager.encryptBoolean(value)
+            val encrypted = safeEncrypt(value.toString())
+            if (encrypted != null) {
+                prefs.edit().putString("zygisk_enabled_encrypted", encrypted).remove("is_zygisk_enabled").apply()
             } else {
-                value.toString()
+                prefs.edit().putBoolean("is_zygisk_enabled", value).apply()
             }
-            prefs.edit().putString("zygisk_enabled_encrypted", encrypted).apply()
         }
 
     var isTelegramDialogDismissed: Boolean
@@ -207,18 +270,20 @@ class SettingsManager(context: Context) {
     var geminiApiKey: String
         get() {
             val encrypted = prefs.getString("gemini_api_key_encrypted", null)
-            return if (encrypted != null && encryptionAvailable) {
-                EncryptionManager.decrypt(encrypted)
-            } else {
-                prefs.getString("gemini_api_key", "") ?: ""
+            if (encrypted != null && encryptionAvailable) {
+                return EncryptionManager.decryptOrNull(encrypted) ?: ""
             }
+            return ""
         }
         set(value) {
-            val encrypted = if (encryptionAvailable) {
-                EncryptionManager.encrypt(value)
-            } else {
-                value
+            if (value.isBlank()) {
+                prefs.edit().remove("gemini_api_key_encrypted").remove("gemini_api_key").apply()
+                return
             }
+            // Sensitive API key: never persist in plaintext if Keystore encryption is unavailable
+            val encrypted = safeEncrypt(value) ?: throw SecurityException(
+                "Cannot store Gemini API key securely: AndroidKeyStore encryption unavailable"
+            )
             prefs.edit().putString("gemini_api_key_encrypted", encrypted).remove("gemini_api_key").apply()
         }
 
@@ -281,4 +346,34 @@ class SettingsManager(context: Context) {
     var useVulkanGpu: Boolean
         get() = prefs.getBoolean("use_vulkan_gpu", true)
         set(value) = prefs.edit().putBoolean("use_vulkan_gpu", value).apply()
+
+    var useGbnfGrammarConstrainedTooling: Boolean
+        get() = prefs.getBoolean("use_gbnf_grammar_constrained_tooling", true)
+        set(value) = prefs.edit().putBoolean("use_gbnf_grammar_constrained_tooling", value).apply()
+
+    private val powerConfigGson = Gson()
+
+    private fun loadLlmPowerConfig(): LlmPowerConfig {
+        val raw = prefs.getString("llm_power_config_json", null)
+        if (raw.isNullOrBlank()) return LlmPowerConfig()
+        return runCatching {
+            powerConfigGson.fromJson(raw, LlmPowerConfig::class.java) ?: LlmPowerConfig()
+        }.getOrElse { e ->
+            Log.w("SettingsManager", "Failed to deserialize LlmPowerConfig, using defaults", e)
+            LlmPowerConfig()
+        }
+    }
+
+    private val _llmPowerConfigFlow = MutableStateFlow(loadLlmPowerConfig())
+    val llmPowerConfigFlow: StateFlow<LlmPowerConfig> = _llmPowerConfigFlow.asStateFlow()
+
+    var llmPowerConfig: LlmPowerConfig
+        get() = _llmPowerConfigFlow.value
+        set(value) {
+            val serialized = runCatching { powerConfigGson.toJson(value) }.getOrNull()
+            if (serialized != null) {
+                prefs.edit().putString("llm_power_config_json", serialized).apply()
+            }
+            _llmPowerConfigFlow.value = value
+        }
 }

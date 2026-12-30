@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteStatement
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import ox.fzer0x.snakeloader.data.Il2CppSnapshotMeta
 import ox.fzer0x.snakeloader.ui.viewmodels.Il2CppClassData
 import ox.fzer0x.snakeloader.ui.viewmodels.Il2CppFieldData
 import ox.fzer0x.snakeloader.ui.viewmodels.Il2CppFilter
@@ -25,9 +26,12 @@ class Il2CppDatabaseHelper(context: Context) : SQLiteOpenHelper(
     companion object {
         private const val TAG = "Il2CppDatabaseHelper"
         private const val DATABASE_NAME = "il2cpp_dumper.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 4
 
         private const val TABLE_CLASSES = "il2cpp_classes"
+        private const val TABLE_SNAPSHOTS = "il2cpp_snapshots"
+        private const val TABLE_SNAPSHOT_CLASSES = "il2cpp_snapshot_classes"
+        private const val TABLE_FUNCTION_FINGERPRINTS = "function_fingerprints"
         private const val COL_ID = "id"
         private const val COL_PKG = "package_name"
         private const val COL_NAME = "name"
@@ -130,6 +134,46 @@ class Il2CppDatabaseHelper(context: Context) : SQLiteOpenHelper(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_il2cpp_cat ON $TABLE_CLASSES($COL_PKG, $COL_CATEGORY_TAG);")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_il2cpp_rel ON $TABLE_CLASSES($COL_PKG, $COL_RELEVANCE_SCORE);")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_il2cpp_flags ON $TABLE_CLASSES($COL_PKG, $COL_IS_ENUM, $COL_IS_VALUE_TYPE, $COL_HAS_METHODS, $COL_HAS_FIELDS);")
+        createSnapshotTables(db)
+        createFingerprintTable(db)
+    }
+
+    private fun createSnapshotTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_SNAPSHOTS (
+                snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_PKG TEXT NOT NULL,
+                label TEXT NOT NULL,
+                app_version TEXT DEFAULT '',
+                engine_type TEXT DEFAULT 'IL2CPP',
+                class_count INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_snap_pkg ON $TABLE_SNAPSHOTS($COL_PKG, created_at);")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_SNAPSHOT_CLASSES (
+                snapshot_id INTEGER NOT NULL,
+                $COL_NAME TEXT NOT NULL,
+                $COL_NAMESPACE TEXT,
+                $COL_FULL_NAME TEXT NOT NULL,
+                $COL_ASSEMBLY TEXT NOT NULL,
+                $COL_PARENT TEXT,
+                $COL_IS_ENUM INTEGER DEFAULT 0,
+                $COL_IS_VALUE_TYPE INTEGER DEFAULT 0,
+                $COL_IS_INTERFACE INTEGER DEFAULT 0,
+                $COL_CLASS_SIZE INTEGER DEFAULT 0,
+                $COL_METHODS_JSON TEXT,
+                $COL_FIELDS_JSON TEXT,
+                $COL_PROPERTIES_JSON TEXT
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_snap_cls_id ON $TABLE_SNAPSHOT_CLASSES(snapshot_id, $COL_FULL_NAME);")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -144,6 +188,30 @@ class Il2CppDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 onCreate(db)
             }
         }
+        if (oldVersion < 3) {
+            createSnapshotTables(db)
+        }
+        if (oldVersion < 4) {
+            createFingerprintTable(db)
+        }
+    }
+
+    private fun createFingerprintTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_FUNCTION_FINGERPRINTS (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_PKG TEXT NOT NULL,
+                module_name TEXT NOT NULL,
+                symbol_name TEXT NOT NULL,
+                rva INTEGER NOT NULL,
+                fingerprint_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE($COL_PKG, module_name, symbol_name, rva)
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fp_pkg_mod ON $TABLE_FUNCTION_FINGERPRINTS($COL_PKG, module_name);")
     }
 
     /**
@@ -708,5 +776,234 @@ class Il2CppDatabaseHelper(context: Context) : SQLiteOpenHelper(
             Log.e(TAG, "Error in searchStringLiterals from SQLite", e)
         }
         return list
+    }
+
+    // ============================================================================
+    // Snapshot Versioning & Diffing Persistence (DB v3)
+    // ============================================================================
+
+    /**
+     * Captures a versioned snapshot of all currently stored classes for [packageName] in a single
+     * server-side SQLite transaction for instant cross-version diffing.
+     */
+    fun saveSnapshot(
+        packageName: String,
+        label: String,
+        appVersion: String = "",
+        engineType: String = "IL2CPP"
+    ): Long {
+        val db = writableDatabase
+        val classCount = getClassesCount(packageName)
+        if (classCount <= 0) return -1L
+
+        val createdAt = System.currentTimeMillis()
+        var snapshotId = -1L
+
+        db.beginTransaction()
+        try {
+            val insertMeta = db.compileStatement(
+                "INSERT INTO $TABLE_SNAPSHOTS ($COL_PKG, label, app_version, engine_type, class_count, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            )
+            insertMeta.bindString(1, packageName)
+            insertMeta.bindString(2, label)
+            insertMeta.bindString(3, appVersion)
+            insertMeta.bindString(4, engineType)
+            insertMeta.bindLong(5, classCount.toLong())
+            insertMeta.bindLong(6, createdAt)
+            snapshotId = insertMeta.executeInsert()
+
+            if (snapshotId > 0L) {
+                db.execSQL(
+                    """
+                    INSERT INTO $TABLE_SNAPSHOT_CLASSES (
+                        snapshot_id, $COL_NAME, $COL_NAMESPACE, $COL_FULL_NAME, $COL_ASSEMBLY, $COL_PARENT,
+                        $COL_IS_ENUM, $COL_IS_VALUE_TYPE, $COL_IS_INTERFACE, $COL_CLASS_SIZE,
+                        $COL_METHODS_JSON, $COL_FIELDS_JSON, $COL_PROPERTIES_JSON
+                    )
+                    SELECT ?, $COL_NAME, $COL_NAMESPACE, $COL_FULL_NAME, $COL_ASSEMBLY, $COL_PARENT,
+                           $COL_IS_ENUM, $COL_IS_VALUE_TYPE, $COL_IS_INTERFACE, $COL_CLASS_SIZE,
+                           $COL_METHODS_JSON, $COL_FIELDS_JSON, $COL_PROPERTIES_JSON
+                    FROM $TABLE_CLASSES
+                    WHERE $COL_PKG = ?
+                    """.trimIndent(),
+                    arrayOf<Any>(snapshotId, packageName)
+                )
+                db.setTransactionSuccessful()
+                Log.i(TAG, "Saved snapshot #$snapshotId '$label' ($classCount classes) for $packageName")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed saving snapshot for $packageName", e)
+            snapshotId = -1L
+        } finally {
+            if (db.inTransaction()) db.endTransaction()
+        }
+        return snapshotId
+    }
+
+    fun listSnapshots(packageName: String): List<Il2CppSnapshotMeta> {
+        val db = readableDatabase
+        val result = mutableListOf<Il2CppSnapshotMeta>()
+        try {
+            val cursor = db.rawQuery(
+                "SELECT snapshot_id, $COL_PKG, label, app_version, engine_type, class_count, created_at " +
+                    "FROM $TABLE_SNAPSHOTS WHERE $COL_PKG = ? ORDER BY created_at DESC",
+                arrayOf(packageName)
+            )
+            while (cursor.moveToNext()) {
+                result.add(
+                    Il2CppSnapshotMeta(
+                        id = cursor.getLong(0),
+                        packageName = cursor.getString(1) ?: packageName,
+                        label = cursor.getString(2) ?: "Snapshot",
+                        appVersion = cursor.getString(3) ?: "",
+                        engineType = cursor.getString(4) ?: "IL2CPP",
+                        classCount = cursor.getInt(5),
+                        createdAt = cursor.getLong(6)
+                    )
+                )
+            }
+            cursor.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error listing snapshots for $packageName", e)
+        }
+        return result
+    }
+
+    fun loadSnapshotClasses(snapshotId: Long): List<Il2CppClassData> {
+        val db = readableDatabase
+        val list = mutableListOf<Il2CppClassData>()
+        try {
+            val cursor = db.rawQuery(
+                """
+                SELECT $COL_NAME, $COL_NAMESPACE, $COL_FULL_NAME, $COL_ASSEMBLY, $COL_PARENT,
+                       $COL_IS_ENUM, $COL_IS_VALUE_TYPE, $COL_IS_INTERFACE, $COL_CLASS_SIZE,
+                       $COL_METHODS_JSON, $COL_FIELDS_JSON, $COL_PROPERTIES_JSON
+                FROM $TABLE_SNAPSHOT_CLASSES
+                WHERE snapshot_id = ?
+                """.trimIndent(),
+                arrayOf(snapshotId.toString())
+            )
+            while (cursor.moveToNext()) {
+                list.add(extractClassFromCursor(cursor))
+            }
+            cursor.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading snapshot #$snapshotId classes", e)
+        }
+        return list
+    }
+
+    fun loadAllClassesForPackage(packageName: String): List<Il2CppClassData> {
+        val db = readableDatabase
+        val list = mutableListOf<Il2CppClassData>()
+        try {
+            val cursor = db.rawQuery(
+                """
+                SELECT $COL_NAME, $COL_NAMESPACE, $COL_FULL_NAME, $COL_ASSEMBLY, $COL_PARENT,
+                       $COL_IS_ENUM, $COL_IS_VALUE_TYPE, $COL_IS_INTERFACE, $COL_CLASS_SIZE,
+                       $COL_METHODS_JSON, $COL_FIELDS_JSON, $COL_PROPERTIES_JSON
+                FROM $TABLE_CLASSES
+                WHERE $COL_PKG = ?
+                """.trimIndent(),
+                arrayOf(packageName)
+            )
+            while (cursor.moveToNext()) {
+                list.add(extractClassFromCursor(cursor))
+            }
+            cursor.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading all classes for $packageName", e)
+        }
+        return list
+    }
+
+    fun deleteSnapshot(snapshotId: Long): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        return try {
+            db.delete(TABLE_SNAPSHOT_CLASSES, "snapshot_id = ?", arrayOf(snapshotId.toString()))
+            val rows = db.delete(TABLE_SNAPSHOTS, "snapshot_id = ?", arrayOf(snapshotId.toString()))
+            db.setTransactionSuccessful()
+            rows > 0
+        } catch (e: Exception) {
+            Log.e(TAG, "Error deleting snapshot #$snapshotId", e)
+            false
+        } finally {
+            if (db.inTransaction()) db.endTransaction()
+        }
+    }
+
+    /**
+     * Persists structural [ox.fzer0x.snakeloader.decompiler.FunctionFingerprint] entries captured
+     * during verified audits so future game updates can relocate stripped native functions via Mini-BinDiff.
+     */
+    fun saveFunctionFingerprints(
+        packageName: String,
+        moduleName: String,
+        fingerprints: List<ox.fzer0x.snakeloader.decompiler.FunctionFingerprint>
+    ) {
+        if (fingerprints.isEmpty()) return
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            val stmt: SQLiteStatement = db.compileStatement(
+                """
+                INSERT OR REPLACE INTO $TABLE_FUNCTION_FINGERPRINTS
+                ($COL_PKG, module_name, symbol_name, rva, fingerprint_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """.trimIndent()
+            )
+            for (fp in fingerprints) {
+                stmt.clearBindings()
+                stmt.bindString(1, packageName)
+                stmt.bindString(2, moduleName)
+                stmt.bindString(3, fp.symbolName)
+                stmt.bindLong(4, fp.rva)
+                stmt.bindString(5, gson.toJson(fp))
+                stmt.bindLong(6, now)
+                stmt.executeInsert()
+            }
+            stmt.close()
+            db.setTransactionSuccessful()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error saving function fingerprints for $packageName/$moduleName", e)
+        } finally {
+            if (db.inTransaction()) db.endTransaction()
+        }
+    }
+
+    /**
+     * Loads previously persisted [ox.fzer0x.snakeloader.decompiler.FunctionFingerprint] entries
+     * for [packageName] and [moduleName] (most recent first).
+     */
+    fun loadFunctionFingerprints(
+        packageName: String,
+        moduleName: String
+    ): List<ox.fzer0x.snakeloader.decompiler.FunctionFingerprint> {
+        val out = mutableListOf<ox.fzer0x.snakeloader.decompiler.FunctionFingerprint>()
+        try {
+            val db = readableDatabase
+            val cursor = db.rawQuery(
+                """
+                SELECT fingerprint_json
+                FROM $TABLE_FUNCTION_FINGERPRINTS
+                WHERE $COL_PKG = ? AND module_name = ?
+                ORDER BY updated_at DESC
+                LIMIT 200
+                """.trimIndent(),
+                arrayOf(packageName, moduleName)
+            )
+            while (cursor.moveToNext()) {
+                val json = cursor.getString(0) ?: continue
+                runCatching {
+                    gson.fromJson(json, ox.fzer0x.snakeloader.decompiler.FunctionFingerprint::class.java)
+                }.getOrNull()?.let { out.add(it) }
+            }
+            cursor.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading function fingerprints for $packageName/$moduleName", e)
+        }
+        return out
     }
 }

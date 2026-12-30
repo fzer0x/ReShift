@@ -108,23 +108,15 @@ class DeviceSpooferManager(
             }
 
             if (ShellExecutor.isRootAvailable()) {
+                // Persist root-only copy under /data/adb/reshift and scrub legacy world-readable /tmp & prop leaks
                 ShellExecutor.execute(
-                    "cp ${configFile.absolutePath} /data/local/tmp/reshift_spoofer.json && chmod 644 /data/local/tmp/reshift_spoofer.json",
+                    "mkdir -p /data/adb/reshift && chmod 700 /data/adb/reshift && " +
+                        "cp ${configFile.absolutePath} $rootConfigPath && chmod 600 $rootConfigPath && " +
+                        "rm -f /data/local/tmp/reshift_spoofer.json /data/local/tmp/spoofer_config.json && " +
+                        "setprop persist.reshift.spoofer_active \"\" 2>/dev/null; " +
+                        "setprop persist.reshift.global_profile_id \"\" 2>/dev/null || true",
                     useRoot = true
                 )
-                ShellExecutor.execute(
-                    "mkdir -p /data/adb/reshift && chmod 755 /data/adb/reshift && cp ${configFile.absolutePath} $rootConfigPath && chmod 644 $rootConfigPath",
-                    useRoot = true
-                )
-                val fallbackPath = "/data/data/ox.fzer0x.snakeloader/files/spoofer_config.json"
-                ShellExecutor.execute(
-                    "cp ${configFile.absolutePath} $fallbackPath && chmod 644 $fallbackPath",
-                    useRoot = true
-                )
-                val activeState = if (configData.isEngineEnabled) "1" else "0"
-                val globalId = configData.globalProfileId ?: ""
-                ShellExecutor.execute("setprop persist.reshift.spoofer_active $activeState", useRoot = true)
-                ShellExecutor.execute("setprop persist.reshift.global_profile_id \"$globalId\"", useRoot = true)
             }
         } catch (e: Exception) {
             e.printStackTrace()

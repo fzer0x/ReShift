@@ -12,8 +12,8 @@ class LibXposedInit : XposedModule() {
     override fun onPackageLoaded(param: PackageLoadedParam) {
         val packageName = param.packageName
 
-        // Ignore system packages and self
-        if (packageName == "com.android.systemui" || packageName == "ox.fzer0x.snakeloader") {
+        // Use shared system/webview/self exclusion guard (in sync with XposedInit)
+        if (XposedInit.shouldSkipTarget(packageName)) {
             return
         }
 

@@ -46,6 +46,159 @@ class ElfParser {
     }
 
     /**
+     * Memory-safe ELF symbol extractor using RandomAccessFile (never loads entire 200MB+ .so into RAM).
+     * Reads only ELF section headers, .dynsym/.symtab, and their linked string tables, returning
+     * function symbols matching any of [neededNames] (or all exported functions if [neededNames] is empty).
+     */
+    fun extractNativeFunctionSymbols(
+        soFile: File,
+        neededNames: Set<String>
+    ): List<ox.fzer0x.snakeloader.data.ElfSymbolCandidate> {
+        if (!soFile.exists() || !soFile.isFile || soFile.length() < 64) return emptyList()
+        val lowerNeedles = neededNames.map { it.lowercase() }.filter { it.length >= 3 }.toSet()
+        val results = mutableListOf<ox.fzer0x.snakeloader.data.ElfSymbolCandidate>()
+        val seen = HashSet<String>()
+
+        return runCatching {
+            RandomAccessFile(soFile, "r").use { raf ->
+                val header = ByteArray(64)
+                raf.readFully(header)
+                if (header[0] != ELF_MAGIC[0] || header[1] != ELF_MAGIC[1] ||
+                    header[2] != ELF_MAGIC[2] || header[3] != ELF_MAGIC[3]) {
+                    return emptyList()
+                }
+                val is64Bit = header[4].toInt() == 2
+                val isLittleEndian = header[5].toInt() == 1
+                val hBuf = ByteBuffer.wrap(header).order(
+                    if (isLittleEndian) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN
+                )
+
+                val eShoff = if (is64Bit) hBuf.getLong(40) else (hBuf.getInt(32).toLong() and 0xFFFFFFFFL)
+                val eShentsize = hBuf.getShort(if (is64Bit) 58 else 46).toInt() and 0xFFFF
+                val eShnum = hBuf.getShort(if (is64Bit) 60 else 48).toInt() and 0xFFFF
+                val fileLen = raf.length()
+
+                if (eShoff <= 0L || eShentsize < 40 || eShnum <= 0 || eShoff + eShentsize.toLong() * eShnum > fileLen) {
+                    return emptyList()
+                }
+
+                // Read section header table only (typically a few KB)
+                val shTableBytes = ByteArray(eShentsize * eShnum)
+                raf.seek(eShoff)
+                raf.readFully(shTableBytes)
+                val shBuf = ByteBuffer.wrap(shTableBytes).order(
+                    if (isLittleEndian) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN
+                )
+
+                data class SecInfo(val type: Int, val offset: Long, val size: Long, val link: Int, val entsize: Long)
+                val sections = ArrayList<SecInfo>(eShnum)
+                for (i in 0 until eShnum) {
+                    val base = i * eShentsize
+                    val shType = shBuf.getInt(base + 4)
+                    val shOffset = if (is64Bit) shBuf.getLong(base + 24) else (shBuf.getInt(base + 16).toLong() and 0xFFFFFFFFL)
+                    val shSize = if (is64Bit) shBuf.getLong(base + 32) else (shBuf.getInt(base + 20).toLong() and 0xFFFFFFFFL)
+                    val shLink = shBuf.getInt(base + if (is64Bit) 40 else 24)
+                    val shEntsize = if (is64Bit) shBuf.getLong(base + 56) else (shBuf.getInt(base + 36).toLong() and 0xFFFFFFFFL)
+                    sections.add(SecInfo(shType, shOffset, shSize, shLink, shEntsize))
+                }
+
+                for (sec in sections) {
+                    if (sec.type != SHT_DYNSYM && sec.type != SHT_SYMTAB) continue
+                    if (sec.link !in sections.indices) continue
+                    val strSec = sections[sec.link]
+                    if (strSec.size <= 0L || strSec.size > 64L * 1024 * 1024) continue
+                    if (sec.offset + sec.size > fileLen || strSec.offset + strSec.size > fileLen) continue
+
+                    val symEntrySize = if (sec.entsize > 0) sec.entsize.toInt() else if (is64Bit) 24 else 16
+                    if (symEntrySize < 16 || sec.size > 64L * 1024 * 1024) continue
+
+                    val strBytes = ByteArray(strSec.size.toInt())
+                    raf.seek(strSec.offset)
+                    raf.readFully(strBytes)
+
+                    val symBytes = ByteArray(sec.size.toInt())
+                    raf.seek(sec.offset)
+                    raf.readFully(symBytes)
+                    val symBuf = ByteBuffer.wrap(symBytes).order(
+                        if (isLittleEndian) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN
+                    )
+
+                    val count = symBytes.size / symEntrySize
+                    for (idx in 0 until count) {
+                        val off = idx * symEntrySize
+                        val stName = symBuf.getInt(off)
+                        val stInfo = if (is64Bit) symBuf.get(off + 4).toInt() and 0xFF else symBuf.get(off + 12).toInt() and 0xFF
+                        val stValue = if (is64Bit) symBuf.getLong(off + 8) else (symBuf.getInt(off + 4).toLong() and 0xFFFFFFFFL)
+                        val stType = stInfo and 0xF
+
+                        if (stValue <= 0x1000L) continue
+                        if (stType != STT_FUNC && stType != STT_NOTYPE) continue
+                        if (stName <= 0 || stName >= strBytes.size) continue
+
+                        var end = stName
+                        while (end < strBytes.size && strBytes[end].toInt() != 0) end++
+                        if (end <= stName) continue
+                        val mangled = String(strBytes, stName, end - stName, Charsets.UTF_8)
+                        val mangledLower = mangled.lowercase()
+
+                        if (lowerNeedles.isNotEmpty() && lowerNeedles.none { mangledLower.contains(it) }) {
+                            continue
+                        }
+                        val dedupKey = "$mangled@$stValue"
+                        if (seen.add(dedupKey)) {
+                            results.add(
+                                ox.fzer0x.snakeloader.data.ElfSymbolCandidate(
+                                    mangledName = mangled,
+                                    demangledName = simpleDemangle(mangled),
+                                    rva = stValue
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            results
+        }.onFailure { e ->
+            Log.w(TAG, "extractNativeFunctionSymbols failed for ${soFile.name}: ${e.message}")
+        }.getOrDefault(emptyList())
+    }
+
+    private fun simpleDemangle(mangled: String): String {
+        if (!mangled.startsWith("_Z")) return mangled
+        // Itanium C++ ABI nested name demangler supporting _ZN, _ZNK (const), _ZNV, _ZNR, _ZNO, _ZL
+        return try {
+            val parts = mutableListOf<String>()
+            var i = 2
+            if (i < mangled.length && mangled[i] == 'L') i++
+            if (i < mangled.length && mangled[i] == 'N') {
+                i++
+                // Skip CV / ref qualifiers (K=const, V=volatile, r=restrict, R/O=ref)
+                while (i < mangled.length && mangled[i] in charArrayOf('K', 'V', 'r', 'R', 'O')) {
+                    i++
+                }
+            }
+            while (i < mangled.length && mangled[i] != 'E') {
+                if (mangled[i] in '0'..'9') {
+                    var len = 0
+                    while (i < mangled.length && mangled[i] in '0'..'9') {
+                        len = len * 10 + (mangled[i] - '0')
+                        i++
+                    }
+                    if (len > 0 && i + len <= mangled.length) {
+                        parts.add(mangled.substring(i, i + len))
+                        i += len
+                    } else break
+                } else {
+                    break
+                }
+            }
+            if (parts.isNotEmpty()) parts.joinToString("::") else mangled
+        } catch (_: Exception) {
+            mangled
+        }
+    }
+
+    /**
      * Extracts and parses an ELF module directly from an APK or file path.
      */
     fun parseElfModule(

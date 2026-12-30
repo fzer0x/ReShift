@@ -1,10 +1,24 @@
 package ox.fzer0x.snakeloader
 
 import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.util.Log
+import com.google.gson.Gson
+import com.google.gson.JsonSyntaxException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class RpcRequest(
     val method: String,
@@ -35,32 +49,73 @@ class RpcBridge(private val context: Context) {
         private const val TIMEOUT_MS = 5000L
     }
 
+    private val settingsManager by lazy { SettingsManager(context) }
+    private val stealthManager by lazy { StealthConfigManager(context, settingsManager) }
+    private val clientMutex = Mutex()
+
     private fun getEffectivePort(): Int {
-        val stealthManager = StealthConfigManager(context, SettingsManager(context))
-        val port = stealthManager.getActivePort()
+        val port = stealthManager.getActiveRpcPort()
         return if (port > 0) port else DEFAULT_RPC_PORT
     }
 
+    private fun getEffectiveSocketName(): String = stealthManager.getActiveRpcSocketName()
+
+    @Volatile
+    var activeTransportLabel: String = "DISCONNECTED"
+        private set
+
     private var rpcServer: Process? = null
+    @Volatile
     private var rpcClient: FridaRpcClient? = null
-    private val scope = CoroutineScope(Dispatchers.Default + Job())
+    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     suspend fun startRpcServer(maxTotalTimeoutMs: Long = 8000L): Boolean = withContext(Dispatchers.IO) {
         val result = withTimeoutOrNull(maxTotalTimeoutMs) {
             val port = getEffectivePort()
-            Log.d(TAG, "Starting RPC bridge connection sequence (Target: 127.0.0.1:$port, Timeout: ${maxTotalTimeoutMs}ms)")
+            val useUnix = stealthManager.isUnixAbstractRpcEnabled()
+            val socketName = getEffectiveSocketName()
+            Log.d(
+                TAG,
+                "Starting RPC bridge connection sequence (UnixAbstract=${if (useUnix) "@$socketName" else "OFF"}, TCP=127.0.0.1:$port, Timeout=${maxTotalTimeoutMs}ms)"
+            )
             var retries = 0
             var lastError: Exception? = null
 
             while (isActive) {
+                // 1. Prefer Linux Unix Abstract Domain Socket (zero TCP port conflicts)
+                if (useUnix) {
+                    try {
+                        val unixClient = FridaRpcClient.forUnixAbstract(socketName)
+                        val testResult = unixClient.call("testConnection")
+                        if (testResult != null) {
+                            Log.d(TAG, "RPC connected via Unix Abstract Socket @$socketName")
+                            clientMutex.withLock {
+                                rpcClient?.close()
+                                rpcClient = unixClient
+                            }
+                            activeTransportLabel = "UNIX (@$socketName)"
+                            return@withTimeoutOrNull true
+                        } else {
+                            unixClient.close()
+                        }
+                    } catch (e: Exception) {
+                        lastError = e
+                    }
+                }
+
+                // 2. Fallback to loopback TCP JSON-RPC
                 try {
                     val client = FridaRpcClient("127.0.0.1", port)
-                    Log.d(TAG, "RPC connection attempt ${retries + 1}...")
+                    Log.d(TAG, "RPC TCP connection attempt ${retries + 1}...")
                     val testResult = client.call("testConnection")
-                    
+
                     if (testResult != null) {
-                        Log.d(TAG, "RPC Connected and verified successfully!")
-                        rpcClient = client
+                        Log.d(TAG, "RPC Connected and verified via TCP 127.0.0.1:$port!")
+                        clientMutex.withLock {
+                            rpcClient?.close()
+                            rpcClient = client
+                        }
+                        activeTransportLabel = "TCP (127.0.0.1:$port)"
                         return@withTimeoutOrNull true
                     } else {
                         Log.w(TAG, "RPC connected but script hasn't exported testConnection yet (attempt ${retries + 1})")
@@ -72,7 +127,7 @@ class RpcBridge(private val context: Context) {
                         Log.d(TAG, "RPC connection status: ${e.message} (retrying...)")
                     }
                 }
-                
+
                 retries++
                 val waitTime = when {
                     retries <= 3 -> 250L
@@ -82,6 +137,7 @@ class RpcBridge(private val context: Context) {
                 delay(waitTime)
             }
             Log.e(TAG, "RPC connection retry loop ended. Last error: ${lastError?.message}")
+            activeTransportLabel = "DISCONNECTED"
             false
         }
         result ?: false
@@ -90,16 +146,17 @@ class RpcBridge(private val context: Context) {
     suspend fun callRpc(method: String, params: List<Any> = emptyList()): RpcResponse {
         return withContext(Dispatchers.IO) {
             try {
-                val client = rpcClient ?: return@withContext RpcResponse(error = "RPC client not initialized")
-                
+                val client = clientMutex.withLock { rpcClient }
+                    ?: return@withContext RpcResponse(error = "RPC client not initialized")
+
                 val result = withTimeoutOrNull(TIMEOUT_MS) {
                     client.call(method, params)
                 }
-                
+
                 if (result == null) {
-                    return@withContext RpcResponse(error = "RPC call timeout after ${TIMEOUT_MS}ms for method: $method")
+                    return@withContext RpcResponse(error = "RPC call timeout or failure after ${TIMEOUT_MS}ms for method: $method")
                 }
-                
+
                 RpcResponse(result = result)
             } catch (e: Exception) {
                 Log.e(TAG, "RPC call failed for $method", e)
@@ -283,101 +340,162 @@ class RpcBridge(private val context: Context) {
     }
 }
 
-class FridaRpcClient(private val host: String, private val port: Int) {
+class FridaRpcClient(
+    private val host: String = "127.0.0.1",
+    private val port: Int = 27043,
+    private val unixAbstractSocketName: String? = null
+) {
     companion object {
         private const val TAG = "FridaRpcClient"
         private const val READ_TIMEOUT_MS = 5000
         private const val CONNECT_TIMEOUT_MS = 1000
+
+        fun forUnixAbstract(socketName: String): FridaRpcClient =
+            FridaRpcClient(host = "", port = 0, unixAbstractSocketName = socketName)
     }
 
-    private var socket: java.net.Socket? = null
+    private val ioLock = ReentrantLock()
+    private val gson = Gson()
+    private var tcpSocket: Socket? = null
+    private var localSocket: LocalSocket? = null
+    private var reader: BufferedReader? = null
+    private var writer: BufferedWriter? = null
     private var nextId = 1
     private var connected = false
 
+    val isUnixTransport: Boolean
+        get() = !unixAbstractSocketName.isNullOrBlank()
+
     init {
-        connect()
+        ioLock.withLock {
+            connectLocked()
+        }
     }
 
-    private fun connect() {
+    private fun connectLocked() {
+        resetConnectionLocked()
         try {
-            socket = java.net.Socket().apply {
-                soTimeout = READ_TIMEOUT_MS
-                connect(java.net.InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            if (!unixAbstractSocketName.isNullOrBlank()) {
+                val ls = LocalSocket()
+                ls.connect(LocalSocketAddress(unixAbstractSocketName, LocalSocketAddress.Namespace.ABSTRACT))
+                ls.soTimeout = READ_TIMEOUT_MS
+                localSocket = ls
+                reader = BufferedReader(InputStreamReader(ls.inputStream, Charsets.UTF_8))
+                writer = BufferedWriter(OutputStreamWriter(ls.outputStream, Charsets.UTF_8))
+                connected = true
+                Log.d(TAG, "Connected via Unix Abstract Socket @$unixAbstractSocketName")
+            } else {
+                val newSocket = Socket().apply {
+                    soTimeout = READ_TIMEOUT_MS
+                    tcpNoDelay = true
+                    connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                }
+                tcpSocket = newSocket
+                reader = BufferedReader(InputStreamReader(newSocket.getInputStream(), Charsets.UTF_8))
+                writer = BufferedWriter(OutputStreamWriter(newSocket.getOutputStream(), Charsets.UTF_8))
+                connected = true
+                Log.d(TAG, "Connected to $host:$port")
             }
-            connected = true
-            Log.d(TAG, "Connected to $host:$port")
         } catch (e: Exception) {
-            connected = false
-            Log.d(TAG, "Connection failed to $host:$port: ${e.message}")
+            resetConnectionLocked()
+            val target = unixAbstractSocketName?.let { "@$it" } ?: "$host:$port"
+            Log.d(TAG, "Connection failed to $target: ${e.message}")
             throw e
         }
     }
 
-    fun call(method: String, params: List<Any> = emptyList()): Any? {
-        return try {
-            if (!connected || socket == null) {
-                connect()
+    private fun resetConnectionLocked() {
+        connected = false
+        try {
+            reader?.close()
+        } catch (_: Exception) { }
+        try {
+            writer?.close()
+        } catch (_: Exception) { }
+        try {
+            tcpSocket?.close()
+        } catch (_: Exception) { }
+        try {
+            localSocket?.close()
+        } catch (_: Exception) { }
+        reader = null
+        writer = null
+        tcpSocket = null
+        localSocket = null
+    }
+
+    private fun isSocketClosedLocked(): Boolean {
+        return if (isUnixTransport) {
+            localSocket == null || localSocket?.isConnected != true
+        } else {
+            tcpSocket == null || tcpSocket?.isClosed == true
+        }
+    }
+
+    fun call(method: String, params: List<Any> = emptyList()): Any? = ioLock.withLock {
+        try {
+            if (!connected || isSocketClosedLocked() || reader == null || writer == null) {
+                connectLocked()
             }
 
             val id = nextId++
             val request = buildJsonRpcRequest(id, method, params)
-            
-            val socket = socket ?: throw Exception("Socket not connected")
-            val output = socket.getOutputStream()
-            val input = socket.getInputStream()
 
-            output.write(request.toByteArray())
-            output.flush()
+            val currentWriter = writer ?: throw IllegalStateException("Writer not initialized")
+            val currentReader = reader ?: throw IllegalStateException("Reader not initialized")
 
-            val buffer = ByteArray(65536)
-            val bytesRead = input.read(buffer)
-            
-            if (bytesRead <= 0) {
-                throw Exception("Connection closed by server")
-            }
-            
-            val response = String(buffer, 0, bytesRead)
-            parseJsonRpcResponse(response)
-        } catch (e: java.net.SocketTimeoutException) {
+            currentWriter.write(request)
+            currentWriter.newLine()
+            currentWriter.flush()
+
+            // NDJSON framing: read complete newline-delimited JSON response regardless of payload size or TCP chunking
+            var responseLine: String?
+            do {
+                responseLine = currentReader.readLine()
+                if (responseLine == null) {
+                    throw SocketException("Connection closed by RPC server")
+                }
+            } while (responseLine.isBlank())
+
+            parseJsonRpcResponse(responseLine, expectedId = id)
+        } catch (e: SocketTimeoutException) {
             Log.e(TAG, "RPC call timeout for $method", e)
-            connected = false
+            resetConnectionLocked()
             null
-        } catch (e: java.net.SocketException) {
-            Log.e(TAG, "Socket error during RPC call", e)
-            connected = false
+        } catch (e: SocketException) {
+            Log.e(TAG, "Socket error during RPC call for $method", e)
+            resetConnectionLocked()
             null
         } catch (e: Exception) {
             Log.e(TAG, "RPC call failed for $method", e)
-            connected = false
+            resetConnectionLocked()
             null
         }
     }
 
     private fun buildJsonRpcRequest(id: Int, method: String, params: List<Any>): String {
-        val paramStr = params.joinToString(",") { formatJsonValue(it) }
-        return """{"jsonrpc":"2.0","id":$id,"method":"$method","params":[$paramStr]}
-"""
+        val payload = mapOf(
+            "jsonrpc" to "2.0",
+            "id" to id,
+            "method" to method,
+            "params" to params
+        )
+        return gson.toJson(payload)
     }
 
-    private fun formatJsonValue(value: Any): String {
-        return when (value) {
-            is String -> "\"${value.replace("\"", "\\\"")}\"" 
-            is Number -> value.toString()
-            is Boolean -> value.toString()
-            else -> "\"${value.toString().replace("\"", "")}\"" 
-        }
-    }
-
-    private fun parseJsonRpcResponse(response: String?): Any? {
+    private fun parseJsonRpcResponse(response: String?, expectedId: Int): Any? {
         return try {
             if (response.isNullOrBlank()) {
                 Log.w(TAG, "Empty response from RPC server")
                 return null
             }
-            
-            val gson = com.google.gson.Gson()
-            val map = gson.fromJson(response, Map::class.java) as? Map<*, *>
-            
+
+            val map = gson.fromJson(response, Map::class.java)
+            val responseId = (map?.get("id") as? Number)?.toInt()
+            if (responseId != null && responseId != expectedId) {
+                Log.w(TAG, "RPC response ID mismatch: expected=$expectedId, got=$responseId")
+            }
+
             when {
                 map != null && map.containsKey("result") -> {
                     Log.d(TAG, "RPC Success: result type = ${map["result"]?.javaClass?.simpleName}")
@@ -395,7 +513,7 @@ class FridaRpcClient(private val host: String, private val port: Int) {
                     null
                 }
             }
-        } catch (e: com.google.gson.JsonSyntaxException) {
+        } catch (e: JsonSyntaxException) {
             Log.e(TAG, "Failed to parse RPC response as JSON: $response", e)
             null
         } catch (e: Exception) {
@@ -404,14 +522,9 @@ class FridaRpcClient(private val host: String, private val port: Int) {
         }
     }
 
-    fun close() {
-        try {
-            socket?.close()
-            connected = false
-            Log.d(TAG, "Socket closed")
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing socket", e)
-        }
+    fun close() = ioLock.withLock {
+        resetConnectionLocked()
+        Log.d(TAG, "Socket closed")
     }
 }
 

@@ -3,9 +3,11 @@ package ox.fzer0x.snakeloader.ai
 import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.network.GeminiApiService
 import ox.fzer0x.snakeloader.network.OllamaApiService
+import java.io.File
 
 class AdaptiveLlmRouter(
     private val fridaManager: FridaManager,
@@ -16,6 +18,7 @@ class AdaptiveLlmRouter(
 
     companion object {
         private const val TAG = "AdaptiveLlmRouter"
+        private const val ON_DEVICE_MAX_PROMPT_CHARS = 16000
     }
 
     private fun getAvailableRamMb(context: Context): Long {
@@ -25,15 +28,59 @@ class AdaptiveLlmRouter(
         return memoryInfo.availMem / (1024 * 1024)
     }
 
+    fun cancelActiveOnDeviceGeneration() {
+        onDeviceLlmEngine.cancelActiveGeneration()
+    }
+
+    fun clearOnDeviceKvCache() {
+        onDeviceLlmEngine.clearKvCache()
+    }
+
+    fun unloadOnDeviceModel(reason: String = "agent_handover"): Boolean {
+        return onDeviceLlmEngine.unloadModelIfIdle(reason)
+    }
+
+    fun supportsNativeGpuOffload(): Boolean = onDeviceLlmEngine.supportsNativeGpuOffload()
+
+    fun isOnDeviceModelLoadedInRam(): Boolean = onDeviceLlmEngine.isModelLoadedInRam()
+
+    private fun computeMaxPromptChars(powerConfig: LlmPowerConfig): Int {
+        // Reserve room for system prompt + output tokens (~3.5 chars/token)
+        val promptTokenBudget = (powerConfig.contextSize - 512).coerceAtLeast(1024)
+        return (promptTokenBudget * 3.5f).toInt().coerceIn(4000, 48000)
+    }
+
+    private fun resolvePreferredOnDeviceModel(context: Context): File? {
+        val configuredPath = fridaManager.settings.onDeviceModelPath
+        if (configuredPath.isNotBlank()) {
+            val configuredFile = File(configuredPath)
+            if (configuredFile.isFile &&
+                configuredFile.length() >= OnDeviceLlmEngine.MIN_VALID_GGUF_BYTES &&
+                onDeviceLlmEngine.validateGgufHeader(configuredFile)
+            ) {
+                return configuredFile
+            }
+        }
+        val downloadedModels = onDeviceLlmEngine.listDownloadedModels(context)
+        return downloadedModels.find { it.name.contains("qwen", ignoreCase = true) }
+            ?: downloadedModels.firstOrNull()
+    }
+
     suspend fun routeAndExecute(
         context: Context,
         prompt: String,
         systemInstruction: String?,
         selectedProviderSetting: String,
+        gbnfGrammar: String? = null,
+        grammarRoot: String = AgentGbnfGrammars.DEFAULT_ROOT_RULE,
+        clearCache: Boolean = true,
         onProgress: ((Int, String) -> Unit)? = null
     ): Result<String> {
         val freeRam = getAvailableRamMb(context)
-        Log.i(TAG, "Routing LLM Request. Provider Setting: $selectedProviderSetting | Free RAM: $freeRam MB | Prompt length: ${prompt.length}")
+        Log.i(
+            TAG,
+            "Routing LLM Request. Provider: $selectedProviderSetting | Free RAM: $freeRam MB | Prompt: ${prompt.length} chars | clearCache=$clearCache | GBNF: ${gbnfGrammar != null}"
+        )
 
         if (selectedProviderSetting == "GEMINI") {
             return executeGemini(prompt, systemInstruction, onProgress)
@@ -44,41 +91,58 @@ class AdaptiveLlmRouter(
         }
 
         if (selectedProviderSetting == "ON_DEVICE_GGUF") {
-            val hasLocalGguf = onDeviceLlmEngine.listDownloadedModels(context).isNotEmpty()
+            val selectedModel = resolvePreferredOnDeviceModel(context)
 
-            if (!hasLocalGguf) {
+            if (selectedModel == null) {
                 Log.w(TAG, "No local GGUF model found on device. Trying fallback to Ollama/Gemini...")
                 return fallbackToOllamaOrGemini(prompt, systemInstruction, onProgress)
             }
 
-            val selectedModelPath = fridaManager.settings.onDeviceModelPath.lowercase()
+            val selectedModelName = selectedModel.name.lowercase()
             val minRamMb = when {
-                selectedModelPath.contains("7b") -> 5500L
-                selectedModelPath.contains("3b") -> 2500L
+                selectedModelName.contains("8b") -> 6000L
+                selectedModelName.contains("7b") -> 5500L
+                selectedModelName.contains("4b") -> 3200L
+                selectedModelName.contains("3b") -> 2500L
                 else -> 1200L
             }
 
             if (freeRam < minRamMb) {
-                Log.w(TAG, "Low RAM ($freeRam MB free, required: $minRamMb MB for $selectedModelPath). Executing inference carefully...")
+                Log.w(TAG, "Low RAM ($freeRam MB free, required: $minRamMb MB for ${selectedModel.name}). Executing inference carefully...")
             }
 
-            val effectivePrompt = if (prompt.length > 12000) {
-                val truncated = truncatePromptSafely(prompt, 12000)
-                Log.i(TAG, "Prompt truncated safely (${prompt.length} -> ${truncated.length} chars) for 4096-token On-Device GGUF Context Window.")
+            val powerConfig = fridaManager.settings.llmPowerConfig
+            val maxPromptChars = computeMaxPromptChars(powerConfig)
+            val effectivePrompt = if (prompt.length > maxPromptChars) {
+                val truncated = truncatePromptSafely(prompt, maxPromptChars)
+                Log.i(TAG, "Prompt truncated safely (${prompt.length} -> ${truncated.length} chars) for On-Device GGUF context window (n_ctx=${powerConfig.contextSize}).")
                 truncated
             } else {
                 prompt
             }
 
-            Log.i(TAG, "Executing native On-Device GGUF inference via llama.cpp C++ Engine (Vulkan GPU: ${fridaManager.settings.useVulkanGpu})...")
-            val result = onDeviceLlmEngine.generateContent(
-                context = context,
-                modelPath = fridaManager.settings.onDeviceModelPath,
-                systemInstruction = systemInstruction,
-                prompt = effectivePrompt,
-                useGpu = fridaManager.settings.useVulkanGpu,
-                onProgress = onProgress
+            val effectiveGrammar = if (fridaManager.settings.useGbnfGrammarConstrainedTooling) gbnfGrammar else null
+            Log.i(
+                TAG,
+                "Executing native On-Device GGUF (${selectedModel.name}) via ${onDeviceLlmEngine.getEngineInfo()} " +
+                    "(Profile: ${powerConfig.profile.shortLabel}, n_ctx=${powerConfig.contextSize}, KV=${powerConfig.kvCacheType.label}, GBNF: ${effectiveGrammar != null}, clearCache: $clearCache)..."
             )
+            val result = try {
+                onDeviceLlmEngine.generateContent(
+                    context = context,
+                    modelPath = selectedModel.absolutePath,
+                    systemInstruction = systemInstruction,
+                    prompt = effectivePrompt,
+                    useGpu = powerConfig.useGpuOffload,
+                    powerConfig = powerConfig,
+                    gbnfGrammar = effectiveGrammar,
+                    grammarRoot = grammarRoot,
+                    clearCache = clearCache,
+                    onProgress = onProgress
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            }
 
             if (result.isSuccess) {
                 return result
@@ -95,43 +159,66 @@ class AdaptiveLlmRouter(
         context: Context,
         prompt: String,
         systemInstruction: String?,
+        gbnfGrammar: String? = null,
+        grammarRoot: String = AgentGbnfGrammars.DEFAULT_ROOT_RULE,
+        clearCache: Boolean = true,
         onProgress: ((Int, String) -> Unit)? = null
     ): Result<String> {
         val freeRam = getAvailableRamMb(context)
-        Log.i(TAG, "Executing Qwen for Script Generation. Free RAM: $freeRam MB")
+        Log.i(TAG, "Executing On-Device GGUF for Script Generation. Free RAM: $freeRam MB | clearCache=$clearCache | GBNF: ${gbnfGrammar != null}")
 
-        val downloadedModels = onDeviceLlmEngine.listDownloadedModels(context)
-        val qwenModel = downloadedModels.find { it.name.contains("qwen", ignoreCase = true) } ?: downloadedModels.firstOrNull()
+        val selectedModel = resolvePreferredOnDeviceModel(context)
 
-        if (qwenModel != null) {
-            val effectivePrompt = if (prompt.length > 12000) truncatePromptSafely(prompt, 12000) else prompt
-            Log.i(TAG, "Executing On-Device Qwen GGUF model (${qwenModel.name})...")
-            val onDeviceRes = onDeviceLlmEngine.generateContent(
-                context = context,
-                modelPath = qwenModel.absolutePath,
-                systemInstruction = systemInstruction,
-                prompt = effectivePrompt,
-                useGpu = fridaManager.settings.useVulkanGpu,
-                onProgress = onProgress
+        if (selectedModel != null) {
+            val powerConfig = fridaManager.settings.llmPowerConfig
+            val maxPromptChars = computeMaxPromptChars(powerConfig)
+            val effectivePrompt = if (prompt.length > maxPromptChars) {
+                truncatePromptSafely(prompt, maxPromptChars)
+            } else {
+                prompt
+            }
+            val effectiveGrammar = if (fridaManager.settings.useGbnfGrammarConstrainedTooling) gbnfGrammar else null
+            Log.i(
+                TAG,
+                "Executing On-Device GGUF model (${selectedModel.name}) via ${onDeviceLlmEngine.getEngineInfo()} " +
+                    "(Profile: ${powerConfig.profile.shortLabel}, n_ctx=${powerConfig.contextSize}, GBNF: ${effectiveGrammar != null}, clearCache: $clearCache)..."
             )
+            val onDeviceRes = try {
+                onDeviceLlmEngine.generateContent(
+                    context = context,
+                    modelPath = selectedModel.absolutePath,
+                    systemInstruction = systemInstruction,
+                    prompt = effectivePrompt,
+                    useGpu = powerConfig.useGpuOffload,
+                    powerConfig = powerConfig,
+                    gbnfGrammar = effectiveGrammar,
+                    grammarRoot = grammarRoot,
+                    clearCache = clearCache,
+                    onProgress = onProgress
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            }
             if (onDeviceRes.isSuccess) {
                 return onDeviceRes
             }
         }
 
         if (fridaManager.settings.ollamaBaseUrl.isNotBlank()) {
-            Log.i(TAG, "Executing Ollama (Qwen) fallback...")
+            Log.i(TAG, "Executing Ollama fallback...")
             val ollamaRes = executeOllama(prompt, systemInstruction, onProgress)
             if (ollamaRes.isSuccess) return ollamaRes
         }
 
         if (fridaManager.settings.geminiApiKey.isNotBlank()) {
-            Log.i(TAG, "Fallback to Gemini for generation since Qwen is unavailable...")
+            Log.i(TAG, "Fallback to Gemini for generation since On-Device GGUF is unavailable...")
             return executeGemini(prompt, systemInstruction, onProgress)
         }
 
-        return Result.failure(IllegalStateException("No Qwen model or fallback LLM provider available."))
+        return Result.failure(IllegalStateException("No local GGUF model or fallback LLM provider available."))
     }
+
+    fun getOnDeviceEngineInfo(): String = onDeviceLlmEngine.getEngineInfo()
 
     private suspend fun fallbackToOllamaOrGemini(
         prompt: String,
@@ -183,20 +270,24 @@ class AdaptiveLlmRouter(
         )
     }
 
-    private fun truncatePromptSafely(prompt: String, maxChars: Int = 12000): String {
+    private fun truncatePromptSafely(prompt: String, maxChars: Int = ON_DEVICE_MAX_PROMPT_CHARS): String {
         if (prompt.length <= maxChars) return prompt
 
-        val cutCandidate = prompt.substring(0, maxChars)
-        val lastDoubleNewline = cutCandidate.lastIndexOf("\n\n")
-        val lastNewline = cutCandidate.lastIndexOf('\n')
+        // Preserve head (65%) and tail (30%) so final instructions/directives at the end are never lost
+        val headBudget = (maxChars * 65) / 100
+        val tailBudget = (maxChars * 30) / 100
+        val marker = "\n\n[... Middle context truncated cleanly for local context window ...]\n\n"
 
-        val cleanCutIndex = when {
-            lastDoubleNewline > maxChars - 1500 -> lastDoubleNewline
-            lastNewline > maxChars - 500 -> lastNewline
-            else -> maxChars
+        val headSlice = prompt.substring(0, headBudget)
+        val cleanHeadEnd = headSlice.lastIndexOf("\n\n").takeIf { it > headBudget - 1500 }
+            ?: headSlice.lastIndexOf('\n').takeIf { it > headBudget - 500 }
+            ?: headBudget
+
+        val rawTailStart = (prompt.length - tailBudget).coerceAtLeast(cleanHeadEnd + 1)
+        val cleanTailStart = prompt.indexOf('\n', rawTailStart).let { idx ->
+            if (idx in rawTailStart until (prompt.length - 1)) idx + 1 else rawTailStart
         }
 
-        val truncatedPart = prompt.substring(0, cleanCutIndex).trimEnd()
-        return "$truncatedPart\n\n[... Remaining class dump truncated cleanly at boundary for local context window ...]"
+        return prompt.substring(0, cleanHeadEnd).trimEnd() + marker + prompt.substring(cleanTailStart).trimStart()
     }
 }

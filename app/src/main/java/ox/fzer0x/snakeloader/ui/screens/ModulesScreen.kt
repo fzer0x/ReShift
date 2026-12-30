@@ -43,6 +43,7 @@ import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.ModuleMetadata
 import ox.fzer0x.snakeloader.ScriptManager
 import ox.fzer0x.snakeloader.ui.components.BadgePill
+import ox.fzer0x.snakeloader.ui.components.GuidedEmptyStateCard
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftCard
 import ox.fzer0x.snakeloader.ui.components.ReShiftChipShape
@@ -68,6 +69,7 @@ fun ModulesScreen(
     var allScripts by remember { mutableStateOf(scriptManager.getScripts()) }
     var showFabMenu by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    val isBeginnerMode by fridaManager.settings.beginnerModeFlow.collectAsState()
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -116,6 +118,9 @@ fun ModulesScreen(
                 title = "Modules",
                 subtitle = "${allScripts.size} modules installed",
                 actions = {
+                    IconButton(onClick = onNavigateToSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
                     IconButton(onClick = { showMenu = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "Options")
                     }
@@ -250,6 +255,35 @@ fun ModulesScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
+
+                if (isBeginnerMode && sortedScripts.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onNavigateToAssetBrowser,
+                            modifier = Modifier.weight(1f).height(36.dp),
+                            shape = ReShiftChipShape,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Icon(Icons.Default.Extension, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("ReShift Library", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onNavigateToCodeShare,
+                            modifier = Modifier.weight(1f).height(36.dp),
+                            shape = ReShiftChipShape,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Icon(Icons.Default.Public, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("CodeShare", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
 
             LazyColumn(
@@ -265,26 +299,20 @@ fun ModulesScreen(
                                 .padding(bottom = 64.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    Icons.Outlined.ExtensionOff,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(80.dp),
-                                    tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                                )
-                                Spacer(Modifier.height(16.dp))
-                                Text(
-                                    "No modules found",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    "Tap + to discover or import modules.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                            }
+                            GuidedEmptyStateCard(
+                                icon = Icons.Outlined.ExtensionOff,
+                                title = "No Modules Installed Yet",
+                                subtitle = "Modules are reusable Frida JavaScript hooks (e.g., SSL bypass, dumpers, game mods).",
+                                steps = listOf(
+                                    "Download a ready-made module from the built-in ReShift Library or Frida CodeShare.",
+                                    "Tap a module to assign it to one or more target apps.",
+                                    "Launch the app from the Apps tab or enable Zygisk for automatic stealth injection."
+                                ),
+                                primaryActionLabel = "Browse ReShift Library",
+                                onPrimaryAction = onNavigateToAssetBrowser,
+                                secondaryActionLabel = "Explore Frida CodeShare",
+                                onSecondaryAction = onNavigateToCodeShare
+                            )
                         }
                     }
                 } else {

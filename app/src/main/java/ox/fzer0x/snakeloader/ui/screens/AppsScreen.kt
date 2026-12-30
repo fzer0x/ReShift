@@ -56,10 +56,17 @@ fun AppsScreen(
     onNavigateToSettings: () -> Unit
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    val isBeginnerMode by fridaManager.settings.beginnerModeFlow.collectAsState()
     val context = LocalContext.current
 
     LaunchedEffect(Unit) {
         viewModel.loadApps(context)
+    }
+
+    LaunchedEffect(isBeginnerMode) {
+        if (isBeginnerMode && viewModel.selectedFilter in listOf("System", "All")) {
+            viewModel.onFilterChange("User")
+        }
     }
 
     Scaffold(
@@ -68,6 +75,9 @@ fun AppsScreen(
             ReShiftTopAppBar(
                 title = "Applications",
                 actions = {
+                    IconButton(onClick = onNavigateToSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
                     IconButton(onClick = { showMenu = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "Options")
                     }
@@ -140,18 +150,50 @@ fun AppsScreen(
 
                 Spacer(Modifier.height(8.dp))
 
+                if (isBeginnerMode) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                        shape = ReShiftChipShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "Tap any app to assign scripts and launch it with ReShift. System apps are hidden for safety.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(horizontal = 4.dp)
                 ) {
-                    val filters = listOf("All", "User", "System", "Active")
-                    items(filters) { filter ->
+                    val filters = if (isBeginnerMode) {
+                        listOf("User" to "My Apps", "Active" to "With Scripts")
+                    } else {
+                        listOf("User" to "User", "Active" to "Active", "All" to "All", "System" to "System")
+                    }
+                    items(filters) { (filterKey, displayLabel) ->
                         FilterChip(
-                            selected = viewModel.selectedFilter == filter,
-                            onClick = { viewModel.onFilterChange(filter) },
-                            label = { Text(filter) },
+                            selected = viewModel.selectedFilter == filterKey,
+                            onClick = { viewModel.onFilterChange(filterKey) },
+                            label = { Text(displayLabel) },
                             shape = ReShiftChipShape,
-                            leadingIcon = if (viewModel.selectedFilter == filter) {
+                            leadingIcon = if (viewModel.selectedFilter == filterKey) {
                                 { Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp)) }
                             } else null
                         )

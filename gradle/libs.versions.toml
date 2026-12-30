@@ -12,6 +12,9 @@ kotlin = "2.4.10"
 composeBom = "2026.06.01"
 koin = "4.0.0"
 libsu = "6.0.0"
+bytehook = "1.0.10"
+apksig = "9.5.3"
+xz = "1.13"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -37,6 +40,9 @@ koin-android = { group = "io.insert-koin", name = "koin-android", version.ref = 
 koin-androidx-compose = { group = "io.insert-koin", name = "koin-androidx-compose", version.ref = "koin" }
 libsu-core = { group = "com.github.topjohnwu.libsu", name = "core", version.ref = "libsu" }
 libsu-service = { group = "com.github.topjohnwu.libsu", name = "service", version.ref = "libsu" }
+bytehook = { group = "com.bytedance", name = "bytehook", version.ref = "bytehook" }
+apksig = { group = "com.android.tools.build", name = "apksig", version.ref = "apksig" }
+xz = { group = "org.tukaani", name = "xz", version.ref = "xz" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

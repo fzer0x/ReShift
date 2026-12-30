@@ -31,9 +31,13 @@ import ox.fzer0x.snakeloader.ZygiskManager
 import ox.fzer0x.snakeloader.ModuleManager
 import ox.fzer0x.snakeloader.ZygiskAppEntry
 import ox.fzer0x.snakeloader.ScriptManager
+import ox.fzer0x.snakeloader.SettingsManager
 import ox.fzer0x.snakeloader.AppInfo
 import ox.fzer0x.snakeloader.DownloadedScript
+import ox.fzer0x.snakeloader.ui.components.GuidedEmptyStateCard
+import ox.fzer0x.snakeloader.ui.components.HelpInfoButton
 import ox.fzer0x.snakeloader.ui.components.ReShiftCard
+import ox.fzer0x.snakeloader.ui.components.ReShiftHelpTopics
 import ox.fzer0x.snakeloader.ui.components.ReShiftTopAppBar
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftChipShape
@@ -50,15 +54,27 @@ fun ZygiskSettingsScreen(
 ) {
     val moduleManager: ModuleManager = koinInject()
     val scriptManager: ScriptManager = koinInject()
+    val settingsManager: SettingsManager = koinInject()
+    val isBeginnerMode by settingsManager.beginnerModeFlow.collectAsState()
     val context = LocalContext.current
     val config = zygiskManager.getConfig()
 
     var zygiskEnabled by remember { mutableStateOf(moduleManager.isZygiskEnabled()) }
     var showAppPicker by remember { mutableStateOf(false) }
     var selectedPackageForScript by remember { mutableStateOf<String?>(null) }
+    var lastAutoSaveLabel by remember { mutableStateOf("Auto-Save Active") }
+    val uiScope = rememberCoroutineScope()
 
     val apps = remember { mutableStateListOf<ZygiskAppEntry>().apply { addAll(config.apps) } }
     val scripts = remember { scriptManager.getScripts() }
+
+    fun markAutoSaved() {
+        lastAutoSaveLabel = "Saved"
+        uiScope.launch {
+            kotlinx.coroutines.delay(1500)
+            lastAutoSaveLabel = "Auto-Save Active"
+        }
+    }
 
     val appInfoMap = remember { mutableStateMapOf<String, AppInfo>() }
 
@@ -81,12 +97,33 @@ fun ZygiskSettingsScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             ReShiftTopAppBar(
-                title = "Zygisk Inject",
+                title = if (isBeginnerMode) "Auto-Inject (Zygisk)" else "Zygisk Inject",
                 actions = {
-                    IconButton(onClick = {
-                        zygiskManager.saveConfig(zygiskManager.getConfig())
-                    }) {
-                        Icon(Icons.Default.Save, contentDescription = "Save Config")
+                    HelpInfoButton(topic = ReShiftHelpTopics.ZygiskInject)
+                    Spacer(Modifier.width(4.dp))
+                    Surface(
+                        color = SuccessGreen.copy(alpha = 0.15f),
+                        shape = ReShiftChipShape,
+                        modifier = Modifier.padding(end = 12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = SuccessGreen,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = lastAutoSaveLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = SuccessGreen
+                            )
+                        }
                     }
                 }
             )
@@ -137,6 +174,7 @@ fun ZygiskSettingsScreen(
                                     zygiskEnabled = it
                                     moduleManager.setZygiskEnabled(it)
                                     zygiskManager.setZygiskEnabled(it)
+                                    markAutoSaved()
                                 }
                             )
                         }
@@ -155,7 +193,11 @@ fun ZygiskSettingsScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "Zygisk early stage injection for stealth. Start target app normally, no need to launch ReShift.",
+                                if (isBeginnerMode) {
+                                    "Scripts load automatically when you open an app normally from your home screen — ideal for stealth & anti-cheat. For quick tests, use the Apps tab."
+                                } else {
+                                    "Zygisk early stage injection for stealth. Start target app normally, no need to launch ReShift."
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -165,36 +207,23 @@ fun ZygiskSettingsScreen(
             }
 
             item {
-                SectionHeader("GLOBAL HOOK LIST")
+                SectionHeader(if (isBeginnerMode) "AUTO-INJECT TARGET APPS" else "GLOBAL HOOK LIST")
             }
 
             if (apps.isEmpty()) {
                 item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(
-                            Icons.Default.AppRegistration,
-                            contentDescription = null,
-                            modifier = Modifier.size(64.dp),
-                            tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                        )
-                        Spacer(Modifier.height(16.dp))
-                        Text(
-                            "No target apps added",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.outline,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            "Tap the + button to add an app for Zygisk injection.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline
-                        )
-                    }
+                    GuidedEmptyStateCard(
+                        icon = Icons.Default.AppRegistration,
+                        title = "No Zygisk Target Apps Added",
+                        subtitle = "Zygisk injects scripts automatically when you open an app normally—great for stealth and anti-cheat.",
+                        steps = listOf(
+                            "Enable 'Zygisk Service' above and ensure Zygisk is enabled in Magisk/KSU/APatch.",
+                            "Add your target app below and assign one or more downloaded scripts.",
+                            "Launch the app directly from your Android home screen — hooks load automatically."
+                        ),
+                        primaryActionLabel = "Add Target App",
+                        onPrimaryAction = { showAppPicker = true }
+                    )
                 }
             } else {
                 items(apps) { entry ->
@@ -207,6 +236,7 @@ fun ZygiskSettingsScreen(
                         onDelete = {
                             zygiskManager.toggleApp(entry.packageName, false)
                             apps.remove(entry)
+                            markAutoSaved()
                         },
                         onSelectScript = {
                             selectedPackageForScript = entry.packageName
@@ -225,6 +255,7 @@ fun ZygiskSettingsScreen(
                 if (apps.none { it.packageName == pkg }) {
                     apps.add(ZygiskAppEntry(pkg))
                 }
+                markAutoSaved()
                 showAppPicker = false
             }
         )
@@ -265,6 +296,7 @@ fun ZygiskSettingsScreen(
                                         }
                                         apps[index] = apps[index].copy(scriptIds = newIds)
                                     }
+                                    markAutoSaved()
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()

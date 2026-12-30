@@ -1,6 +1,6 @@
 /**
- * RP GRAND MOBILE (OUTDATED)
- * @version 1.0 (OUTDATED)
+ * RP GRAND MOBILE
+ * @version 1.2 (Game v113 / 232)
  * Target: com.Grand.Napal
  * @description Mod Menu for RP GRAND MOBILE
  * @APK: assets/Menu_RP.apk
@@ -12,29 +12,57 @@ const CONFIG = {
     moduleName: "libUE4.so",
     offsets: {
         MainLuaState: {
-            sendConsoleCommand: 0x7DB04D4,
-            CallRemote: 0x7DB9188,
-            SendBrowserExecute: 0x7DB933C,
-            PhotomodeFly: 0x7DAC69C,
-            flyState: 0x7DB1928,
-            SetVehicleTuning: 0x7DB23FC,
-            setHealth: 0x7DB13E4
+            sendConsoleCommand: 0x3F32D80,
+            CallRemote: 0x3F29F68,
+            SendBrowserExecute: 0x3F29EE0,
+            SendClientMessage: 0x3F29E14,
+            EventRegister: 0x3F29B44,
+            PhotomodeFly: 0x3F3B498,
+            flyState: 0x3F315C0,
+            SetVehicleTuning: 0x3F2FA34,
+            setHealth: 0x3F31BB8,
+            setLogged: 0x3F3B1B0,
+            ChangeSettings: 0x3F2E610,
+            ActivateNitro: 0x3F40148
+        },
+        MainVehicle: {
+            ActivateNitro: 0x3FD38B0
+        },
+        CEFWidget: {
+            allEventsTrigger: 0x3FE84E8
         },
         LuaLib: {
-            Conv_StringToLuaValue: 0x70818FC,
-            Conv_BoolToLuaValue: 0x708165C,
-            Conv_IntToLuaValue: 0x70819C4,
-            Conv_FloatToLuaValue: 0x7081E88
+            Conv_StringToLuaValue: 0x36B8058,
+            Conv_BoolToLuaValue: 0x36B7F14,
+            Conv_IntToLuaValue: 0x36B7FC8,
+            Conv_FloatToLuaValue: 0x36B7E80,
+            LuaCreateTable: 0x36B7498,
+            LuaRunString: 0x36B9428
+        },
+        GameMode: {
+            MyMainChar: 0xAA0,
+            MainController: 0xAA8,
+            pNetGame: 0x1EE0
+        },
+        PlayerController: {
+            AcknowledgedPawn: 0x2A0,
+            PlayerCameraManager: 0x2B8,
+            CheatManager: 0x338
         },
         CharacterMovementComponent: {
-            SetMovementMode: 0xAA1AB14
+            SetMovementModeVTableOffset: 0x5D8
+        },
+        CheatManager: {
+            ToggleDebugCameraVTableOffset: 0x330
         },
         HUD: {
-            DrawHUD: 0x0A389D58,
-            Project: 0x0A38B6DC,
-            DrawLine: 0x0A38BD10,
-            DrawRect: 0x0A38BC60,
-            DrawText: 0x0A38AD0C
+            PlayerOwner: 0x220,
+            Canvas: 0x270,
+            DrawHUD: 0x5E79F14,
+            Project: 0x5E7B794,
+            DrawLine: 0x5E7BDC8,
+            DrawRect: 0x5E7BD18,
+            DrawText: 0x5E7ADC4
         }
     }
 };
@@ -71,8 +99,10 @@ let instances = {
 
     // Fahrzeug-Tuning & PhotomodeFly & Survival
     vehicleTorqueMultiplier: 1.0, // Motor Drehmoment Multiplier (1.0x - 5.0x)
+    lastAppliedTorqueMultiplier: 1.0,
     photomodeFlyActive: false,    // PhotomodeFly Flugmodus
     debugCameraActive: false,     // Toggle Debug Camera
+    lastDebugCameraTrigger: 0,
     lastNitroTrigger: 0,
     lastMedkitTrigger: 0,
     lastArmorTrigger: 0,
@@ -142,15 +172,41 @@ function isWidgetVisible(wPtr) {
 
 function getLocalPlayerActor(mainLua) {
     try {
-        if (!mainLua || !isValidPtr(mainLua)) return null;
-        const gameMode = mainLua.add(0x2F0).readPointer();
-        if (!isValidPtr(gameMode)) return null;
+        if (mainLua && isValidPtr(mainLua)) {
+            const gameMode = mainLua.add(0x2F0).readPointer();
+            if (isValidPtr(gameMode)) {
+                const myChar = gameMode.add(CONFIG.offsets.GameMode.MyMainChar).readPointer();
+                if (isValidPtr(myChar)) return myChar;
+            }
+        }
+        // Fallback via AHUD::PlayerOwner -> AcknowledgedPawn
+        if (instances.lastHudPtr && isValidPtr(instances.lastHudPtr)) {
+            const pc = instances.lastHudPtr.add(CONFIG.offsets.HUD.PlayerOwner).readPointer();
+            if (isValidPtr(pc)) {
+                const pawn = pc.add(CONFIG.offsets.PlayerController.AcknowledgedPawn).readPointer();
+                if (isValidPtr(pawn)) return pawn;
+            }
+        }
+        return null;
+    } catch (e) {
+        return null;
+    }
+}
 
-        let myChar = gameMode.add(0xA80).readPointer();
-        if (!isValidPtr(myChar)) myChar = gameMode.add(0x9C8).readPointer();
-        if (!isValidPtr(myChar)) myChar = gameMode.add(0x4E8).readPointer();
-        if (!isValidPtr(myChar)) return null;
-        return myChar;
+function getLocalPlayerController(mainLua) {
+    try {
+        if (mainLua && isValidPtr(mainLua)) {
+            const gameMode = mainLua.add(0x2F0).readPointer();
+            if (isValidPtr(gameMode)) {
+                const pc = gameMode.add(CONFIG.offsets.GameMode.MainController).readPointer();
+                if (isValidPtr(pc)) return pc;
+            }
+        }
+        if (instances.lastHudPtr && isValidPtr(instances.lastHudPtr)) {
+            const pc = instances.lastHudPtr.add(CONFIG.offsets.HUD.PlayerOwner).readPointer();
+            if (isValidPtr(pc)) return pc;
+        }
+        return null;
     } catch (e) {
         return null;
     }
@@ -162,7 +218,7 @@ function getLocalVehicle(mainLua) {
         if (!myChar || !isValidPtr(myChar)) return null;
         let veh = myChar.add(0x6A0).readPointer();
         if (!isValidPtr(veh)) veh = myChar.add(0x698).readPointer();
-        if (!isValidPtr(veh)) veh = myChar.add(0x6C0).readPointer();
+        if (!isValidPtr(veh)) veh = myChar.add(0x6B0).readPointer();
         if (!isValidPtr(veh)) return null;
         return veh;
     } catch (e) {
@@ -171,17 +227,21 @@ function getLocalVehicle(mainLua) {
 }
 
 function applyVehicleTorque(mainLua) {
-    if (typeof instances.vehicleTorqueMultiplier !== 'number' || instances.vehicleTorqueMultiplier <= 1.0) return;
+    const mult = (typeof instances.vehicleTorqueMultiplier === 'number') ? instances.vehicleTorqueMultiplier : 1.0;
+    if (mult <= 1.0 && instances.lastAppliedTorqueMultiplier <= 1.0) return;
     try {
         const veh = getLocalVehicle(mainLua);
         if (veh && isValidPtr(veh)) {
-            // FGearEngine Pointer at 0x2F0 in LATEST_UPDATE.json
+            // FGearVehicle::mEngine @ 0x2F0
             let engine = veh.add(0x2F0).readPointer();
             if (!isValidPtr(engine)) engine = veh.add(0x4C0).readPointer();
 
             if (engine && isValidPtr(engine)) {
-                engine.add(0x210).writeFloat(instances.vehicleTorqueMultiplier); // mTorqueScale
-                engine.add(0x21C).writeFloat(15000.0); // mLimitRpm (Drehzahlbegrenzer)
+                engine.add(0x210).writeFloat(mult); // mTorqueScale
+                if (mult > 1.0) {
+                    engine.add(0x21C).writeFloat(15000.0); // mLimitRpm
+                }
+                instances.lastAppliedTorqueMultiplier = mult;
             }
         }
     } catch (_) { }
@@ -193,19 +253,19 @@ function triggerNitro() {
         const veh = getLocalVehicle(instances.mainLuaState);
         if (veh && isValidPtr(veh)) {
             try {
-                // MainVehicle.ActivateNitro offset 0x7DBEEEC
-                const nitroAddr = libUE4.base.add(0x7DBEEEC);
+                // AMainVehicle::ActivateNitro
+                const nitroAddr = libUE4.base.add(CONFIG.offsets.MainVehicle.ActivateNitro);
                 const nitroFunc = new NativeFunction(nitroAddr, 'void', ['pointer']);
                 nitroFunc(veh);
             } catch (_) {
-                // Fallback: MainLuaState.ActivateNitro offset 0x7DA9208
-                const nitroAddrLua = libUE4.base.add(0x7DA9208);
+                // Fallback: UMainLuaState::ActivateNitro
+                const nitroAddrLua = libUE4.base.add(CONFIG.offsets.MainLuaState.ActivateNitro);
                 const nitroFuncLua = new NativeFunction(nitroAddrLua, 'void', ['pointer']);
                 nitroFuncLua(instances.mainLuaState);
             }
         } else {
-            // Fallback: MainLuaState.ActivateNitro offset 0x7DA9208
-            const nitroAddrLua = libUE4.base.add(0x7DA9208);
+            // Fallback: UMainLuaState::ActivateNitro
+            const nitroAddrLua = libUE4.base.add(CONFIG.offsets.MainLuaState.ActivateNitro);
             const nitroFuncLua = new NativeFunction(nitroAddrLua, 'void', ['pointer']);
             nitroFuncLua(instances.mainLuaState);
         }
@@ -233,20 +293,21 @@ function allocFString(str) {
 function createLuaStringValue(str) {
     const stubs = getLuaConvStubs();
     if (!stubs || !stubs.strConv) return null;
-    const luaVal = Memory.alloc(32);
+    const luaVal = Memory.alloc(96);
+    luaVal.writeByteArray(new Array(96).fill(0));
     const fstr = allocFString(str);
     stubs.strConv(luaVal, fstr);
     return luaVal;
 }
 
 function createEmptyLuaTable(worldContext) {
-    if (!libUE4.base || libUE4.base.isNull()) return null;
+    const stubs = getLuaConvStubs();
+    if (!stubs || !stubs.createTable) return null;
     try {
-        const addr = libUE4.base.add(0x708BBAC); // LuaCreateTable
-        const func = new NativeFunction(addr, 'void', ['pointer', 'pointer', 'pointer']);
-        const luaVal = Memory.alloc(32);
-        const ctx = (worldContext && isValidPtr(worldContext)) ? worldContext : (instances.mainLuaState || ptr(0));
-        func(luaVal, ctx, ptr(0));
+        const luaVal = Memory.alloc(96);
+        luaVal.writeByteArray(new Array(96).fill(0));
+        const ctx = (worldContext && isValidPtr(worldContext)) ? worldContext : (instances.lastHudPtr || instances.mainLuaState || ptr(0));
+        stubs.createTable(luaVal, ctx, ptr(0));
         return luaVal;
     } catch (_) {
         return null;
@@ -290,17 +351,16 @@ function callLuaRemoteEvent(eventName, argsTable) {
 }
 
 function runLuaCodeWithContext(worldContext, codeStr) {
-    if (!libUE4.base || libUE4.base.isNull() || !codeStr) return false;
+    const stubs = getLuaConvStubs();
+    if (!stubs || !stubs.runString || !codeStr) return false;
     try {
-        const ctx = (worldContext && isValidPtr(worldContext)) ? worldContext : (instances.mainLuaState || ptr(0));
-        const luaRunStringAddr = libUE4.base.add(0x7084F58);
-        const luaRunFunc = new NativeFunction(luaRunStringAddr, 'void', ['pointer', 'pointer', 'pointer', 'pointer', 'pointer']);
-
-        const outRes = Memory.alloc(32);
+        const ctx = (worldContext && isValidPtr(worldContext)) ? worldContext : (instances.lastHudPtr || instances.mainLuaState || ptr(0));
+        const outRes = Memory.alloc(96);
+        outRes.writeByteArray(new Array(96).fill(0));
         const codeFStr = allocFString(codeStr);
         const pathFStr = allocFString("reshift_survival.lua");
 
-        luaRunFunc(outRes, ctx, ptr(0), codeFStr, pathFStr);
+        stubs.runString(outRes, ctx, ptr(0), codeFStr, pathFStr);
         console.log(`[LuaRunString] Executed with context ${ctx}: ${codeStr}`);
         return true;
     } catch (e) {
@@ -312,7 +372,7 @@ function runLuaCodeWithContext(worldContext, codeStr) {
 function sendCefEvent(evtName, evtData) {
     if (!instances.cefWidget || !isValidPtr(instances.cefWidget)) return false;
     try {
-        const addr = libUE4.base.add(0x7D848B8);
+        const addr = libUE4.base.add(CONFIG.offsets.CEFWidget.allEventsTrigger);
         const func = new NativeFunction(addr, 'void', ['pointer', 'pointer', 'pointer']);
         const nameFStr = allocFString(evtName);
         const dataFStr = allocFString(evtData || "");
@@ -422,12 +482,44 @@ function getLuaConvStubs() {
             mem.add(16).writePointer(targetAddr);
             return new NativeFunction(mem, 'void', ['pointer', 'pointer']);
         };
+        const createStub2 = (targetAddr) => {
+            const mem = Memory.alloc(32);
+            Memory.protect(mem, 32, 'rwx');
+            mem.writeByteArray([
+                0xe8, 0x03, 0x00, 0xaa, // mov x8, x0
+                0xe0, 0x03, 0x01, 0xaa, // mov x0, x1
+                0xe1, 0x03, 0x02, 0xaa, // mov x1, x2
+                0x70, 0x00, 0x00, 0x58, // ldr x16, #12 (mem + 24)
+                0x00, 0x02, 0x1f, 0xd6, // br x16
+                0x1f, 0x20, 0x03, 0xd5  // nop
+            ]);
+            mem.add(24).writePointer(targetAddr);
+            return new NativeFunction(mem, 'void', ['pointer', 'pointer', 'pointer']);
+        };
+        const createStub4 = (targetAddr) => {
+            const mem = Memory.alloc(48);
+            Memory.protect(mem, 48, 'rwx');
+            mem.writeByteArray([
+                0xe8, 0x03, 0x00, 0xaa, // mov x8, x0
+                0xe0, 0x03, 0x01, 0xaa, // mov x0, x1
+                0xe1, 0x03, 0x02, 0xaa, // mov x1, x2
+                0xe2, 0x03, 0x03, 0xaa, // mov x2, x3
+                0xe3, 0x03, 0x04, 0xaa, // mov x3, x4
+                0x70, 0x00, 0x00, 0x58, // ldr x16, #12 (mem + 32)
+                0x00, 0x02, 0x1f, 0xd6, // br x16
+                0x1f, 0x20, 0x03, 0xd5  // nop
+            ]);
+            mem.add(32).writePointer(targetAddr);
+            return new NativeFunction(mem, 'void', ['pointer', 'pointer', 'pointer', 'pointer', 'pointer']);
+        };
         const luaLibOffsets = (CONFIG.offsets && CONFIG.offsets.LuaLib) ? CONFIG.offsets.LuaLib : {};
-        const strConv = createStub(base.add(luaLibOffsets.Conv_StringToLuaValue || 0x70818FC));
-        const boolConv = createStub(base.add(luaLibOffsets.Conv_BoolToLuaValue || 0x708165C));
-        const intConv = createStub(base.add(luaLibOffsets.Conv_IntToLuaValue || 0x70819C4));
-        const floatConv = createStub(base.add(luaLibOffsets.Conv_FloatToLuaValue || 0x7081E88));
-        luaConvStubs = { strConv, boolConv, intConv, floatConv };
+        const strConv = createStub(base.add(luaLibOffsets.Conv_StringToLuaValue));
+        const boolConv = createStub(base.add(luaLibOffsets.Conv_BoolToLuaValue));
+        const intConv = createStub(base.add(luaLibOffsets.Conv_IntToLuaValue));
+        const floatConv = createStub(base.add(luaLibOffsets.Conv_FloatToLuaValue));
+        const createTable = createStub2(base.add(luaLibOffsets.LuaCreateTable));
+        const runString = createStub4(base.add(luaLibOffsets.LuaRunString));
+        luaConvStubs = { strConv, boolConv, intConv, floatConv, createTable, runString };
     } catch (e) {
         console.log(`[!] initLuaConvStubs error: ${e}`);
     }
@@ -462,16 +554,21 @@ function togglePhotomodeFly(state) {
                 if (movComp && isValidPtr(movComp)) {
                     if (libUE4.base) {
                         try {
-                            const setModeAddr = libUE4.base.add(CONFIG.offsets.CharacterMovementComponent.SetMovementMode);
-                            const setMovementMode = new NativeFunction(setModeAddr, 'void', ['pointer', 'uint8', 'uint8']);
+                            const vtable = movComp.readPointer();
+                            const setModeAddr = isValidPtr(vtable)
+                                ? vtable.add(CONFIG.offsets.CharacterMovementComponent.SetMovementModeVTableOffset).readPointer()
+                                : null;
+                            const setMovementMode = (setModeAddr && isValidPtr(setModeAddr))
+                                ? new NativeFunction(setModeAddr, 'void', ['pointer', 'uint8', 'uint8'])
+                                : null;
                             if (instances.photomodeFlyActive) {
-                                setMovementMode(movComp, 5, 0); // 5 = MOVE_Flying
+                                if (setMovementMode) setMovementMode(movComp, 5, 0); // 5 = MOVE_Flying
                                 movComp.add(0x168).writeU8(5); // 5 = MOVE_Flying
                                 movComp.add(0x388).writeU8(1); // bCheatFlying = true
                                 movComp.add(0x198).writeFloat(2500.0); // MaxFlySpeed
                                 movComp.add(0x150).writeFloat(0.0); // GravityScale = 0.0
                             } else {
-                                setMovementMode(movComp, 1, 0); // 1 = MOVE_Walking
+                                if (setMovementMode) setMovementMode(movComp, 1, 0); // 1 = MOVE_Walking
                                 movComp.add(0x168).writeU8(1); // 1 = MOVE_Walking
                                 movComp.add(0x388).writeU8(0); // bCheatFlying = false
                                 movComp.add(0x150).writeFloat(1.0); // GravityScale = 1.0
@@ -484,7 +581,7 @@ function togglePhotomodeFly(state) {
 
         if (libUE4.base && mainLua) {
             try {
-                // UMainLuaState::flyState @ 0x7DB1928 in LATEST_UPDATE.json
+                // UMainLuaState::flyState
                 const flyAddr = libUE4.base.add(CONFIG.offsets.MainLuaState.flyState);
                 if (flyAddr && !flyAddr.isNull()) {
                     const stateBuf = Memory.alloc(64);
@@ -493,8 +590,8 @@ function togglePhotomodeFly(state) {
             } catch (_) { }
 
             try {
-                // UMainLuaState::PhotomodeFly @ 0x7DAC69C in LATEST_UPDATE.json
-                const photoAddr = libUE4.base.add(CONFIG.offsets.MainLuaState.PhotomodeFly || 0x7DAC69C);
+                // UMainLuaState::PhotomodeFly
+                const photoAddr = libUE4.base.add(CONFIG.offsets.MainLuaState.PhotomodeFly);
                 if (photoAddr && !photoAddr.isNull()) {
                     new NativeFunction(photoAddr, 'void', ['pointer', 'pointer'])(mainLua, allocLuaBool(instances.photomodeFlyActive));
                 }
@@ -512,10 +609,13 @@ function toggleDebugCamera(state) {
         if (libUE4.base && instances.mainLuaState) {
             const playerController = getLocalPlayerController(instances.mainLuaState);
             if (playerController && isValidPtr(playerController)) {
-                const cheatMgrPtr = playerController.add(CONFIG.offsets.PlayerController.CheatManager || 0x478).readPointer();
+                const cheatMgrPtr = playerController.add(CONFIG.offsets.PlayerController.CheatManager).readPointer();
                 if (cheatMgrPtr && isValidPtr(cheatMgrPtr)) {
-                    const toggleCamAddr = libUE4.base.add(CONFIG.offsets.CheatManager.ToggleDebugCamera || 0xAA1E0A0);
-                    if (toggleCamAddr && !toggleCamAddr.isNull()) {
+                    const vtable = cheatMgrPtr.readPointer();
+                    const toggleCamAddr = isValidPtr(vtable)
+                        ? vtable.add(CONFIG.offsets.CheatManager.ToggleDebugCameraVTableOffset).readPointer()
+                        : null;
+                    if (toggleCamAddr && isValidPtr(toggleCamAddr)) {
                         new NativeFunction(toggleCamAddr, 'void', ['pointer'])(cheatMgrPtr);
                     }
                 }
@@ -630,7 +730,7 @@ function readTextFileNative(path) {
             const cMode = Memory.allocUtf8String("r");
             const fp = _nativeFopen(cPath, cMode);
             if (fp && !fp.isNull()) {
-                const bufSize = 4096;
+                const bufSize = 16384;
                 const buf = Memory.alloc(bufSize);
                 const bytesRead = _nativeFread(buf, 1, bufSize - 1, fp);
                 _nativeFclose(fp);
@@ -661,10 +761,149 @@ const configCandidatePaths = [
     "/sdcard/Documents/reshift_config.json"
 ];
 
+const CONFIG_SYNC_PORT = 27481;
+let _localhostSyncStarted = false;
+let _localhostSyncInFlight = false;
+let _latestSocketConfigJson = null;
+let _lastSocketSyncTime = 0;
+
+function startLocalhostConfigSync() {
+    if (_localhostSyncStarted) return;
+    _localhostSyncStarted = true;
+    if (typeof Socket === "undefined" || typeof Socket.connect !== "function") return;
+
+    setInterval(function () {
+        if (_localhostSyncInFlight) return;
+        _localhostSyncInFlight = true;
+        try {
+            Socket.connect({
+                family: "ipv4",
+                host: "127.0.0.1",
+                port: CONFIG_SYNC_PORT
+            }).then(function (conn) {
+                return conn.input.read(16384).then(function (buf) {
+                    try { conn.close(); } catch (_) { }
+                    if (buf && buf.byteLength > 5) {
+                        const bytes = new Uint8Array(buf);
+                        let str = "";
+                        for (let i = 0; i < bytes.length; i++) {
+                            str += String.fromCharCode(bytes[i]);
+                        }
+                        if (str.length > 5 && str.indexOf("{") !== -1) {
+                            _latestSocketConfigJson = str;
+                            _lastSocketSyncTime = Date.now();
+                        }
+                    }
+                    _localhostSyncInFlight = false;
+                }).catch(function () {
+                    try { conn.close(); } catch (_) { }
+                    _localhostSyncInFlight = false;
+                });
+            }).catch(function () {
+                _localhostSyncInFlight = false;
+            });
+        } catch (_) {
+            _localhostSyncInFlight = false;
+        }
+    }, 250);
+}
+
+function applyConfigObject(cfg) {
+    if (typeof cfg.espActive === "boolean") instances.deviceEspActive = cfg.espActive;
+    if (typeof cfg.espStyle === "string") instances.deviceEspStyle = cfg.espStyle;
+    if (typeof cfg.lineMode === "string") instances.deviceLineMode = cfg.lineMode;
+    if (typeof cfg.radarActive === "boolean") instances.deviceRadarActive = cfg.radarActive;
+    if (typeof cfg.friendlyProtect === "boolean") instances.friendlyProtect = cfg.friendlyProtect;
+
+    if (typeof cfg.aimActive === "boolean") instances.aimActive = cfg.aimActive;
+    if (typeof cfg.targetVehicleOccupants === "boolean") instances.targetVehicleOccupants = cfg.targetVehicleOccupants;
+    if (typeof cfg.aimAssistMode === "string") instances.aimAssistMode = cfg.aimAssistMode;
+
+    if (typeof cfg.senseRadius === "number") {
+        instances.senseRadius = Math.max(20.0, Math.min(150.0, cfg.senseRadius));
+    }
+
+    if (typeof cfg.aimCorrectionZ === "number") instances.aimCorrectionZ = cfg.aimCorrectionZ;
+    if (typeof cfg.smoothFactor === "number") instances.smoothFactor = cfg.smoothFactor;
+
+    if (typeof cfg.fovCircleActive === "boolean") instances.fovCircleActive = cfg.fovCircleActive;
+    if (typeof cfg.fovCenterDotActive === "boolean") instances.fovCenterDotActive = cfg.fovCenterDotActive;
+    if (typeof cfg.fovSkin === "string") instances.fovSkin = cfg.fovSkin;
+    if (typeof cfg.fovOffsetX === "number") instances.fovOffsetX = cfg.fovOffsetX;
+
+    if (typeof cfg.vehicleTorqueMultiplier === "number") {
+        instances.vehicleTorqueMultiplier = Math.max(1.0, Math.min(5.0, cfg.vehicleTorqueMultiplier));
+    }
+
+    if (typeof cfg.photomodeFlyActive === "boolean") {
+        if (instances.photomodeFlyActive !== cfg.photomodeFlyActive) {
+            instances.photomodeFlyActive = cfg.photomodeFlyActive;
+            togglePhotomodeFly(cfg.photomodeFlyActive);
+        }
+    }
+
+    if (typeof cfg.debugCameraTrigger === "number") {
+        if (instances.lastDebugCameraTrigger === undefined || cfg.debugCameraTrigger !== instances.lastDebugCameraTrigger) {
+            const isFirstSync = (instances.lastDebugCameraTrigger === undefined || instances.lastDebugCameraTrigger === 0);
+            instances.lastDebugCameraTrigger = cfg.debugCameraTrigger;
+            if (!isFirstSync) {
+                toggleDebugCamera(typeof cfg.debugCameraActive === "boolean" ? cfg.debugCameraActive : !instances.debugCameraActive);
+            }
+        }
+    } else if (typeof cfg.debugCameraActive === "boolean") {
+        if (instances.debugCameraActive !== cfg.debugCameraActive) {
+            instances.debugCameraActive = cfg.debugCameraActive;
+            toggleDebugCamera(cfg.debugCameraActive);
+        }
+    }
+
+    if (typeof cfg.nitroTrigger === "number") {
+        if (instances.lastNitroTrigger === undefined || cfg.nitroTrigger !== instances.lastNitroTrigger) {
+            const isFirstSync = (instances.lastNitroTrigger === undefined || instances.lastNitroTrigger === 0);
+            instances.lastNitroTrigger = cfg.nitroTrigger;
+            if (!isFirstSync) {
+                triggerNitro();
+            }
+        }
+    }
+
+    if (typeof cfg.medkitTrigger === "number") {
+        if (instances.lastMedkitTrigger === undefined || cfg.medkitTrigger !== instances.lastMedkitTrigger) {
+            const isFirstSync = (instances.lastMedkitTrigger === undefined || instances.lastMedkitTrigger === 0);
+            instances.lastMedkitTrigger = cfg.medkitTrigger;
+            if (!isFirstSync) {
+                triggerMedkit();
+            }
+        }
+    }
+
+    if (typeof cfg.armorTrigger === "number") {
+        if (instances.lastArmorTrigger === undefined || cfg.armorTrigger !== instances.lastArmorTrigger) {
+            const isFirstSync = (instances.lastArmorTrigger === undefined || instances.lastArmorTrigger === 0);
+            instances.lastArmorTrigger = cfg.armorTrigger;
+            if (!isFirstSync) {
+                triggerArmor();
+            }
+        }
+    }
+}
+
 function syncConfigFromFile() {
     const now = Date.now();
     if (now - instances.lastConfigSyncTime < 200) return;
     instances.lastConfigSyncTime = now;
+
+    // Ensure non-blocking No-Root localhost sync is running
+    startLocalhostConfigSync();
+
+    // Prioritize live localhost sync from Menu_RP (works without root or storage permissions)
+    if (_latestSocketConfigJson && (now - _lastSocketSyncTime) < 2000) {
+        try {
+            const cfg = JSON.parse(_latestSocketConfigJson);
+            applyConfigObject(cfg);
+            return;
+        } catch (_) { }
+    }
 
     for (let i = 0; i < configCandidatePaths.length; i++) {
         const filePath = configCandidatePaths[i];
@@ -673,75 +912,7 @@ function syncConfigFromFile() {
         if (content && content.length > 5) {
             try {
                 const cfg = JSON.parse(content);
-                if (typeof cfg.espActive === "boolean") instances.deviceEspActive = cfg.espActive;
-                if (typeof cfg.espStyle === "string") instances.deviceEspStyle = cfg.espStyle;
-                if (typeof cfg.lineMode === "string") instances.deviceLineMode = cfg.lineMode;
-                if (typeof cfg.radarActive === "boolean") instances.deviceRadarActive = cfg.radarActive;
-                if (typeof cfg.friendlyProtect === "boolean") instances.friendlyProtect = cfg.friendlyProtect;
-
-                if (typeof cfg.aimActive === "boolean") instances.aimActive = cfg.aimActive;
-                if (typeof cfg.targetVehicleOccupants === "boolean") instances.targetVehicleOccupants = cfg.targetVehicleOccupants;
-                if (typeof cfg.aimAssistMode === "string") instances.aimAssistMode = cfg.aimAssistMode;
-
-                if (typeof cfg.senseRadius === "number") {
-                    instances.senseRadius = Math.max(20.0, Math.min(150.0, cfg.senseRadius));
-                }
-
-                if (typeof cfg.aimCorrectionZ === "number") instances.aimCorrectionZ = cfg.aimCorrectionZ;
-                if (typeof cfg.smoothFactor === "number") instances.smoothFactor = cfg.smoothFactor;
-
-                if (typeof cfg.fovCircleActive === "boolean") instances.fovCircleActive = cfg.fovCircleActive;
-                if (typeof cfg.fovCenterDotActive === "boolean") instances.fovCenterDotActive = cfg.fovCenterDotActive;
-                if (typeof cfg.fovSkin === "string") instances.fovSkin = cfg.fovSkin;
-                if (typeof cfg.fovOffsetX === "number") instances.fovOffsetX = cfg.fovOffsetX;
-
-                if (typeof cfg.vehicleTorqueMultiplier === "number") {
-                    instances.vehicleTorqueMultiplier = Math.max(1.0, Math.min(5.0, cfg.vehicleTorqueMultiplier));
-                }
-
-                if (typeof cfg.photomodeFlyActive === "boolean") {
-                    if (instances.photomodeFlyActive !== cfg.photomodeFlyActive) {
-                        instances.photomodeFlyActive = cfg.photomodeFlyActive;
-                        togglePhotomodeFly(cfg.photomodeFlyActive);
-                    }
-                }
-
-                if (typeof cfg.debugCameraActive === "boolean") {
-                    if (instances.debugCameraActive !== cfg.debugCameraActive) {
-                        instances.debugCameraActive = cfg.debugCameraActive;
-                        toggleDebugCamera(cfg.debugCameraActive);
-                    }
-                }
-
-                if (typeof cfg.nitroTrigger === "number") {
-                    if (instances.lastNitroTrigger === undefined || cfg.nitroTrigger !== instances.lastNitroTrigger) {
-                        const isFirstSync = (instances.lastNitroTrigger === undefined || instances.lastNitroTrigger === 0);
-                        instances.lastNitroTrigger = cfg.nitroTrigger;
-                        if (!isFirstSync) {
-                            triggerNitro();
-                        }
-                    }
-                }
-
-                if (typeof cfg.medkitTrigger === "number") {
-                    if (instances.lastMedkitTrigger === undefined || cfg.medkitTrigger !== instances.lastMedkitTrigger) {
-                        const isFirstSync = (instances.lastMedkitTrigger === undefined || instances.lastMedkitTrigger === 0);
-                        instances.lastMedkitTrigger = cfg.medkitTrigger;
-                        if (!isFirstSync) {
-                            triggerMedkit();
-                        }
-                    }
-                }
-
-                if (typeof cfg.armorTrigger === "number") {
-                    if (instances.lastArmorTrigger === undefined || cfg.armorTrigger !== instances.lastArmorTrigger) {
-                        const isFirstSync = (instances.lastArmorTrigger === undefined || instances.lastArmorTrigger === 0);
-                        instances.lastArmorTrigger = cfg.armorTrigger;
-                        if (!isFirstSync) {
-                            triggerArmor();
-                        }
-                    }
-                }
+                applyConfigObject(cfg);
                 break;
             } catch (_) { }
         }
@@ -850,18 +1021,10 @@ function performSmoothAimLock(mainLua, cfg) {
             return;
         }
 
-        const gameMode = mainLua.add(0x2F0).readPointer();
-        if (!gameMode || gameMode.isNull() || gameMode.compare(ptr("0x10000")) < 0) return;
-        let pc = gameMode.add(0xA88).readPointer();
-        if (!isValidPtr(pc)) {
-            pc = gameMode.add(0x9D0).readPointer();
-        }
-        if (!isValidPtr(pc)) {
-            pc = gameMode.add(0x4F0).readPointer();
-        }
+        const pc = getLocalPlayerController(mainLua);
         if (!isValidPtr(pc)) return;
 
-        const camMgr = pc.add(0x2B8).readPointer();
+        const camMgr = pc.add(CONFIG.offsets.PlayerController.PlayerCameraManager).readPointer();
         if (!camMgr || camMgr.isNull() || camMgr.compare(ptr("0x10000")) < 0) return;
         const pov = camMgr.add(0x1AF0);
         const camX = pov.readFloat();
@@ -1170,11 +1333,9 @@ function scanNearbyPlayersInternal() {
         }
 
         try {
-            let pc = gameMode.add(0xA88).readPointer();
-            if (!isValidPtr(pc)) pc = gameMode.add(0x9D0).readPointer();
-            if (!isValidPtr(pc)) pc = gameMode.add(0x4F0).readPointer();
+            const pc = getLocalPlayerController(mainLua);
             if (isValidPtr(pc)) {
-                const camMgr = pc.add(0x2B8).readPointer();
+                const camMgr = pc.add(CONFIG.offsets.PlayerController.PlayerCameraManager).readPointer();
                 if (isValidPtr(camMgr)) {
                     const pov = camMgr.add(0x1AF0);
                     const yaw = pov.add(16).readFloat();
@@ -1567,9 +1728,7 @@ function scanNearbyPlayersInternal() {
         }
 
         try {
-            let netGame = gameMode.add(0x1E88).readPointer();
-            if (!isValidPtr(netGame)) netGame = gameMode.add(0x1DC0).readPointer();
-            if (!isValidPtr(netGame)) netGame = gameMode.add(0xEC0).readPointer();
+            const netGame = gameMode.add(CONFIG.offsets.GameMode.pNetGame).readPointer();
             if (isValidPtr(netGame)) {
                 const playerPool = netGame.add(0xF8).readPointer();
                 if (isValidPtr(playerPool)) {
@@ -1977,15 +2136,15 @@ function initEspHooks(base) {
         hookMLS(mlsOffsets.CallRemote);
         hookMLS(mlsOffsets.SendBrowserExecute);
         hookMLS(mlsOffsets.setHealth);
-        hookMLS(0x7DB9444); // SendClientMessage
-        hookMLS(0x7DB954C); // EventRegister
-        hookMLS(0x7DACC48); // setLogged
-        hookMLS(0x7DB3190); // ChangeSettings
+        hookMLS(mlsOffsets.SendClientMessage);
+        hookMLS(mlsOffsets.EventRegister);
+        hookMLS(mlsOffsets.setLogged);
+        hookMLS(mlsOffsets.ChangeSettings);
     }
 
     // CEFWidget Interceptor to capture cefWidget pointer and log all UI events
     try {
-        const cefEvtAddr = base.add(0x7D848B8);
+        const cefEvtAddr = base.add(CONFIG.offsets.CEFWidget.allEventsTrigger);
         Interceptor.attach(cefEvtAddr, {
             onEnter: function (args) {
                 if (args[0] && isValidPtr(args[0])) {
@@ -2013,10 +2172,17 @@ function initEspHooks(base) {
                 const nowTs = Date.now();
                 if (nowTs - instances.lastHudRenderTime < 3) return; // Deduplizierungs-Guard
                 instances.lastHudRenderTime = nowTs;
+                instances.lastHudPtr = hud;
 
                 // Capture BaseCharacter & CEFWidget pointers from local player pawn
                 try {
-                    const localPawn = hud.add(0x2A8).readPointer();
+                    const pc = hud.add(CONFIG.offsets.HUD.PlayerOwner).readPointer();
+                    let localPawn = isValidPtr(pc)
+                        ? pc.add(CONFIG.offsets.PlayerController.AcknowledgedPawn).readPointer()
+                        : null;
+                    if (!isValidPtr(localPawn)) {
+                        localPawn = hud.add(0x2A8).readPointer();
+                    }
                     if (localPawn && isValidPtr(localPawn)) {
                         const cefPtr = localPawn.add(0x4B8).readPointer();
                         if (cefPtr && isValidPtr(cefPtr)) {
@@ -2028,12 +2194,12 @@ function initEspHooks(base) {
                 // Sync Konfiguration aus /data/local/tmp/reshift_config.json
                 syncConfigFromFile();
 
-                // Apply Continuous Vehicle Torque Multiplier (0x2F0)
-                if (instances.mainLuaState && instances.vehicleTorqueMultiplier > 1.0) {
+                // Apply Continuous Vehicle Torque Multiplier (or reset to 1.0)
+                if (instances.mainLuaState) {
                     applyVehicleTorque(instances.mainLuaState);
                 }
 
-                const canvas = hud.add(0x270).readPointer();
+                const canvas = hud.add(CONFIG.offsets.HUD.Canvas).readPointer();
                 if (!canvas || canvas.isNull()) return;
 
                 const sizeX = canvas.add(0x40).readInt();

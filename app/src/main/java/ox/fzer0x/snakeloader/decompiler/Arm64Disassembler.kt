@@ -11,9 +11,30 @@ import java.nio.ByteOrder
 class Arm64Disassembler {
 
     /**
-     * Disassembles a raw byte array starting at specified address into [DisassemblyLine] objects.
+     * Disassembles [bytes] for any supported architecture using native Capstone 5.0.3 when available,
+     * falling back to the pure-Kotlin ARM64 decoder on non-native environments (e.g. JVM unit tests).
+     */
+    fun disassemble(
+        bytes: ByteArray,
+        baseAddress: Long,
+        arch: AsmArch = AsmArch.ARM64,
+        maxInstructions: Int = 128
+    ): List<DisassemblyLine> {
+        val nativeLines = NativeAsmEngine.disassembleNative(bytes, baseAddress, arch, maxInstructions)
+        if (!nativeLines.isNullOrEmpty()) {
+            return nativeLines
+        }
+        return disassembleArm64Fallback(bytes, baseAddress, maxInstructions)
+    }
+
+    /**
+     * Disassembles a raw byte array starting at specified address into [DisassemblyLine] objects (ARM64).
      */
     fun disassembleArm64(bytes: ByteArray, baseAddress: Long, maxInstructions: Int = 128): List<DisassemblyLine> {
+        return disassemble(bytes, baseAddress, AsmArch.ARM64, maxInstructions)
+    }
+
+    private fun disassembleArm64Fallback(bytes: ByteArray, baseAddress: Long, maxInstructions: Int = 128): List<DisassemblyLine> {
         val lines = mutableListOf<DisassemblyLine>()
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -299,35 +320,36 @@ class Arm64Disassembler {
         var lastReturnValue = "0"
 
         for (line in lines) {
-            when (line.mnemonic) {
-                "STP", "LDP" -> {
+            when (line.mnemonic.uppercase()) {
+                "STP", "LDP", "PUSH", "POP" -> {
                     // Prologue / Epilogue setup
                 }
-                "BL" -> {
+                "BL", "CALL" -> {
                     hasCalls = true
-                    sb.append("    // Call ${line.operands}\n")
-                    sb.append("    a0 = ${line.operands.substringAfterLast("0x")}(a0, a1);\n")
+                    val target = line.branchTargetAddress ?: line.operands
+                    sb.append("    // Call $target\n")
+                    sb.append("    a0 = sub_${target.substringAfterLast("0x")}(a0, a1);\n")
                     lastReturnValue = "a0"
                 }
-                "BLR" -> {
+                "BLR", "BLX" -> {
                     hasCalls = true
                     sb.append("    // Call Function Pointer ${line.operands}\n")
                     sb.append("    a0 = ((func_ptr)${line.operands})(a0, a1);\n")
                     lastReturnValue = "a0"
                 }
-                "MOV" -> {
+                "MOV", "MOVZ", "MOVN", "MOVK", "MOVS" -> {
                     sb.append("    // ${line.mnemonic} ${line.operands}\n")
                 }
-                "LDR", "LDRB", "LDRH" -> {
+                "LDR", "LDRB", "LDRH", "LDRSW", "LDUR" -> {
                     sb.append("    // Load: ${line.operands}\n")
                 }
-                "STR", "STRB", "STRH" -> {
+                "STR", "STRB", "STRH", "STUR" -> {
                     sb.append("    // Store: ${line.operands}\n")
                 }
-                "CMP" -> {
+                "CMP", "CMN", "TST" -> {
                     sb.append("    // Compare ${line.operands}\n")
                 }
-                "CSEL" -> {
+                "CSEL", "CSINC", "CSINV", "CSNEG" -> {
                     sb.append("    // Conditional Select ${line.operands}\n")
                 }
                 "CBZ" -> {
@@ -340,12 +362,17 @@ class Arm64Disassembler {
                     val target = line.operands.substringAfter(',')
                     sb.append("    if ($reg != 0) goto $target;\n")
                 }
-                "SVC" -> {
+                "SVC", "SYSCALL" -> {
                     sb.append("    // Linux System Call (${line.operands})\n")
                     sb.append("    a0 = syscall(a0, a1, a2);\n")
                 }
-                "RET" -> {
+                "RET", "RETA", "RETAA", "RETAB", "RETQ" -> {
                     sb.append("    return $lastReturnValue;\n")
+                }
+                "BX" -> {
+                    if (line.operands.equals("lr", ignoreCase = true)) {
+                        sb.append("    return $lastReturnValue;\n")
+                    }
                 }
             }
         }

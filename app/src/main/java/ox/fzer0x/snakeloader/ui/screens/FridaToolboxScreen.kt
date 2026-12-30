@@ -29,10 +29,12 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.ScriptManager
+import ox.fzer0x.snakeloader.ui.components.HelpInfoButton
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftCard
 import ox.fzer0x.snakeloader.ui.components.ReShiftChipShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftDialogShape
+import ox.fzer0x.snakeloader.ui.components.ReShiftHelpTopics
 import ox.fzer0x.snakeloader.ui.components.ReShiftTopAppBar
 import ox.fzer0x.snakeloader.ui.components.SectionHeader
 import ox.fzer0x.snakeloader.ui.components.StatusBadge
@@ -55,10 +57,12 @@ fun FridaToolboxScreen(
     onNavigateToIl2CppInspector: ((DumperEngine) -> Unit)? = null,
     onNavigateToStalker: (() -> Unit)? = null,
     onNavigateToDexDecompiler: (() -> Unit)? = null,
-    onNavigateToDeviceSpoofer: (() -> Unit)? = null
+    onNavigateToDeviceSpoofer: (() -> Unit)? = null,
+    onNavigateToFridaPatcher: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val isBeginnerMode by fridaManager.settings.beginnerModeFlow.collectAsState()
 
     var showProcessDialog by remember { mutableStateOf(false) }
     var showShellDialog by remember { mutableStateOf(false) }
@@ -99,7 +103,7 @@ fun FridaToolboxScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             ReShiftTopAppBar(
-                title = "Frida Toolbox",
+                title = if (isBeginnerMode) "Tools & Frida" else "Frida Toolbox",
                 onBack = onBack,
                 actions = {
                     IconButton(onClick = { refreshSettings() }) {
@@ -178,68 +182,94 @@ fun FridaToolboxScreen(
 
                         Spacer(Modifier.height(14.dp))
 
-                        Text(
-                            text = "Execution Mode Strategy",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(8.dp))
-
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                BinaryChoiceChip(
-                                    label = "Auto",
-                                    selected = selectedBinary == "auto",
-                                    onClick = {
-                                        selectedBinary = "auto"
-                                        fridaManager.selectedFridaBinary = "auto"
-                                        refreshSettings()
-                                    },
-                                    modifier = Modifier.weight(1f)
+                        if (!isBeginnerMode) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Execution Mode Strategy",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                BinaryChoiceChip(
-                                    label = "Server",
-                                    selected = selectedBinary == "server",
-                                    onClick = {
-                                        selectedBinary = "server"
-                                        fridaManager.selectedFridaBinary = "server"
-                                        refreshSettings()
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                )
-                                BinaryChoiceChip(
-                                    label = "Inject",
-                                    selected = selectedBinary == "inject",
-                                    onClick = {
-                                        selectedBinary = "inject"
-                                        fridaManager.selectedFridaBinary = "inject"
-                                        refreshSettings()
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                )
+                                HelpInfoButton(topic = ReShiftHelpTopics.ExecutionMode)
                             }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                BinaryChoiceChip(
-                                    label = "RPC (CLI)",
-                                    selected = selectedBinary == "cli",
-                                    onClick = {
-                                        selectedBinary = "cli"
-                                        fridaManager.selectedFridaBinary = "cli"
-                                        refreshSettings()
-                                    },
-                                    modifier = Modifier.weight(1f)
+                            Text(
+                                text = "Recommended for beginners: Auto",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                            Spacer(Modifier.height(8.dp))
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    BinaryChoiceChip(
+                                        label = "Auto",
+                                        selected = selectedBinary == "auto",
+                                        onClick = {
+                                            selectedBinary = "auto"
+                                            fridaManager.selectedFridaBinary = "auto"
+                                            refreshSettings()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    BinaryChoiceChip(
+                                        label = "Server",
+                                        selected = selectedBinary == "server",
+                                        onClick = {
+                                            selectedBinary = "server"
+                                            fridaManager.selectedFridaBinary = "server"
+                                            refreshSettings()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    BinaryChoiceChip(
+                                        label = "Inject",
+                                        selected = selectedBinary == "inject",
+                                        onClick = {
+                                            selectedBinary = "inject"
+                                            fridaManager.selectedFridaBinary = "inject"
+                                            refreshSettings()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    BinaryChoiceChip(
+                                        label = "RPC (CLI)",
+                                        selected = selectedBinary == "cli",
+                                        onClick = {
+                                            selectedBinary = "cli"
+                                            fridaManager.selectedFridaBinary = "cli"
+                                            refreshSettings()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    BinaryChoiceChip(
+                                        label = "Zygisk (Gadget)",
+                                        selected = selectedBinary == "gadget",
+                                        onClick = {
+                                            selectedBinary = "gadget"
+                                            fridaManager.selectedFridaBinary = "gadget"
+                                            refreshSettings()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.CheckCircle, null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = "Automatic mode active (recommended)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                BinaryChoiceChip(
-                                    label = "Zygisk (Gadget)",
-                                    selected = selectedBinary == "gadget",
-                                    onClick = {
-                                        selectedBinary = "gadget"
-                                        fridaManager.selectedFridaBinary = "gadget"
-                                        refreshSettings()
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                )
+                                HelpInfoButton(topic = ReShiftHelpTopics.ExecutionMode)
                             }
                         }
 
@@ -285,7 +315,8 @@ fun FridaToolboxScreen(
                 }
             }
 
-            // SECTION 2: SYSTEM ENVIRONMENT & SECURITY
+            // SECTION 2: SYSTEM ENVIRONMENT & SECURITY (Expert Mode)
+            if (!isBeginnerMode) {
             item {
                 SectionHeader("System Security & Environment")
                 ReShiftCard {
@@ -339,6 +370,7 @@ fun FridaToolboxScreen(
                         )
                     }
                 }
+            }
             }
 
             // SECTION 3: CORE ANALYSIS & INSTRUMENTATION TOOLS
@@ -399,20 +431,43 @@ fun FridaToolboxScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         GridActionCard(
-                            title = "Advanced Config",
-                            subtitle = "Runtime Options, Environment & Frida Toolchain",
-                            icon = Icons.Default.SettingsSuggest,
-                            color = MaterialTheme.colorScheme.secondary,
-                            onClick = { onNavigateToAdvancedFrida?.invoke("com.example.app") },
-                            modifier = Modifier.fillMaxWidth()
+                            title = "Frida APK Patcher",
+                            subtitle = "Embed Gadget into .APK",
+                            icon = Icons.Default.Build,
+                            color = WarningOrange,
+                            onClick = { onNavigateToFridaPatcher?.invoke() },
+                            modifier = Modifier.weight(1f)
                         )
+                        if (!isBeginnerMode) {
+                            GridActionCard(
+                                title = "Advanced Config",
+                                subtitle = "Runtime & Toolchain",
+                                icon = Icons.Default.SettingsSuggest,
+                                color = MaterialTheme.colorScheme.secondary,
+                                onClick = { onNavigateToAdvancedFrida?.invoke("com.example.app") },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
 
             // SECTION 4: POWER UTILITIES & SYSTEM ACTIONS
+            if (isBeginnerMode) {
+                item {
+                    OutlinedButton(
+                        onClick = { fridaManager.settings.isBeginnerMode = false },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = ReShiftButtonShape
+                    ) {
+                        Icon(Icons.Default.Tune, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Switch to Expert Mode for SELinux, Shell & Process Tools", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else {
             item {
                 SectionHeader("Power Utilities & Actions")
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -442,6 +497,7 @@ fun FridaToolboxScreen(
                     )
                     PowerControlCard(fridaManager = fridaManager)
                 }
+            }
             }
         }
 

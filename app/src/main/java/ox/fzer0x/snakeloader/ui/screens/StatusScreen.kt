@@ -61,6 +61,8 @@ fun StatusScreen(
     onNavigateToDeviceSpoofer: (() -> Unit)? = null
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    var activeHelpTopic by remember { mutableStateOf<HelpTopic?>(null) }
+    val isBeginnerMode by fridaManager.settings.beginnerModeFlow.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -76,6 +78,9 @@ fun StatusScreen(
                 isBrandTitle = true,
                 isActiveStatus = viewModel.fridaRunning,
                 actions = {
+                    IconButton(onClick = onNavigateToSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
                     IconButton(onClick = { scope.launch { viewModel.refreshStatus(context, force = true) } }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                     }
@@ -133,38 +138,111 @@ fun StatusScreen(
             verticalArrangement = Arrangement.spacedBy(4.dp),
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
-            item {
-                QuickActionsGrid(
-                    isFridaRunning = viewModel.fridaRunning,
-                    onStartFrida = { viewModel.startFridaServer(force = viewModel.fridaRunning) },
-                    onOpenToolbox = onNavigateToToolbox,
-                    onOpenSettings = onNavigateToSettings,
-                    onOpenIl2CppDumper = { onNavigateToIl2CppInspector?.invoke(DumperEngine.IL2CPP) },
-                    onOpenUe4Dumper = { onNavigateToIl2CppInspector?.invoke(DumperEngine.UE4) },
-                    onOpenHardwareSpoofer = { onNavigateToDeviceSpoofer?.invoke() },
-                    onOpenMemoryInspector = { onNavigateToMemoryInspector?.invoke() },
-                    isLoading = viewModel.isLoading,
-                    hasRoot = viewModel.hasRoot
-                )
+            if (isBeginnerMode) {
+                item {
+                    BeginnerQuickActionsSection(
+                        hasRoot = viewModel.hasRoot,
+                        isModuleInstalled = viewModel.isModuleInstalled,
+                        hasModuleUpdate = viewModel.hasModuleUpdate,
+                        isFridaRunning = viewModel.fridaRunning,
+                        isLoading = viewModel.isLoading,
+                        onToggleMode = { fridaManager.settings.isBeginnerMode = false },
+                        onStartFrida = { viewModel.startFridaServer(force = viewModel.fridaRunning) },
+                        onOpenSettings = onNavigateToSettings,
+                        onOpenRootHelp = { activeHelpTopic = ReShiftHelpTopics.RootAccess },
+                        onOpenMemoryInspector = { onNavigateToMemoryInspector?.invoke() },
+                        onOpenGameDumper = { onNavigateToIl2CppInspector?.invoke(DumperEngine.IL2CPP) },
+                        onOpenHardwareSpoofer = { onNavigateToDeviceSpoofer?.invoke() },
+                        onOpenToolbox = onNavigateToToolbox
+                    )
+                }
+            } else {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SectionHeader("Quick Actions")
+                        ModeSwitchPill(
+                            isBeginnerMode = false,
+                            onToggle = { fridaManager.settings.isBeginnerMode = true }
+                        )
+                    }
+                    QuickActionsGrid(
+                        isFridaRunning = viewModel.fridaRunning,
+                        onStartFrida = { viewModel.startFridaServer(force = viewModel.fridaRunning) },
+                        onOpenToolbox = onNavigateToToolbox,
+                        onOpenSettings = onNavigateToSettings,
+                        onOpenIl2CppDumper = { onNavigateToIl2CppInspector?.invoke(DumperEngine.IL2CPP) },
+                        onOpenUe4Dumper = { onNavigateToIl2CppInspector?.invoke(DumperEngine.UE4) },
+                        onOpenHardwareSpoofer = { onNavigateToDeviceSpoofer?.invoke() },
+                        onOpenMemoryInspector = { onNavigateToMemoryInspector?.invoke() },
+                        isLoading = viewModel.isLoading,
+                        hasRoot = viewModel.hasRoot
+                    )
+                }
             }
 
             item {
                 Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    SectionHeader("System Environment")
+                    SectionHeader(if (isBeginnerMode) "System Status (Tap to Fix / Configure)" else "System Environment")
                     ReShiftCard {
                         Column(modifier = Modifier.padding(14.dp)) {
-                            StatusRow(
-                                label = "Frida Service",
-                                value = if (viewModel.isLoading) "..." else if (viewModel.fridaRunning) "Active" else "Inactive",
-                                color = if (viewModel.fridaRunning) SuccessGreen else MaterialTheme.colorScheme.error,
-                                icon = Icons.Outlined.Dns
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(ReShiftChipShape)
+                                    .clickable(enabled = !viewModel.isLoading) {
+                                        if (viewModel.hasRoot) {
+                                            viewModel.startFridaServer(force = viewModel.fridaRunning)
+                                        } else {
+                                            activeHelpTopic = ReShiftHelpTopics.RootAccess
+                                        }
+                                    }
+                            ) {
+                                StatusRow(
+                                    label = "Frida Service",
+                                    value = if (viewModel.isLoading) "..." else if (viewModel.fridaRunning) "Active" else "Inactive · Tap to start",
+                                    color = if (viewModel.fridaRunning) SuccessGreen else MaterialTheme.colorScheme.error,
+                                    icon = Icons.Outlined.Dns
+                                )
+                                if (viewModel.fridaRunning) {
+                                    Text(
+                                        "Version ${viewModel.fridaVersion} · Tap to restart",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(start = 28.dp)
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant
                             )
-                            if (viewModel.fridaRunning) {
-                                Text(
-                                    "Version ${viewModel.fridaVersion}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(start = 28.dp)
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(ReShiftChipShape)
+                                    .clickable { onNavigateToToolbox() }
+                            ) {
+                                StatusRow(
+                                    label = "Injection Mode",
+                                    value = when (if (viewModel.selectedFridaBinary != "auto") viewModel.selectedFridaBinary else viewModel.runningFridaBinary) {
+                                        "cli" -> "RPC (CLI)"
+                                        "inject" -> "Inject"
+                                        "server" -> "Server"
+                                        "gadget" -> "Zygisk (Gadget)"
+                                        "auto" -> "Auto-Detect"
+                                        else -> if (viewModel.fridaRunning) "Active" else "None"
+                                    },
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    icon = Icons.Outlined.Layers
                                 )
                             }
 
@@ -174,32 +252,19 @@ fun StatusScreen(
                                 color = MaterialTheme.colorScheme.outlineVariant
                             )
 
-                            StatusRow(
-                                label = "Injection Mode",
-                                value = when (if (viewModel.selectedFridaBinary != "auto") viewModel.selectedFridaBinary else viewModel.runningFridaBinary) {
-                                    "cli" -> "RPC (CLI)"
-                                    "inject" -> "Inject"
-                                    "server" -> "Server"
-                                    "gadget" -> "Zygisk (Gadget)"
-                                    "auto" -> "Auto-Detect"
-                                    else -> if (viewModel.fridaRunning) "Active" else "None"
-                                },
-                                color = MaterialTheme.colorScheme.secondary,
-                                icon = Icons.Outlined.Layers
-                            )
-
-                            HorizontalDivider(
-                                modifier = Modifier.padding(vertical = 8.dp),
-                                thickness = 0.5.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant
-                            )
-
-                            StatusRow(
-                                label = "Detection Stealth",
-                                value = if (viewModel.isStealthModeEnabled) "Active" else "Default",
-                                color = if (viewModel.isStealthModeEnabled) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                                icon = Icons.Outlined.AdminPanelSettings
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(ReShiftChipShape)
+                                    .clickable { onNavigateToSettings() }
+                            ) {
+                                StatusRow(
+                                    label = "Detection Stealth",
+                                    value = if (viewModel.isStealthModeEnabled) "Active" else "Default",
+                                    color = if (viewModel.isStealthModeEnabled) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    icon = Icons.Outlined.AdminPanelSettings
+                                )
+                            }
 
                             HorizontalDivider(
                                 modifier = Modifier.padding(vertical = 8.dp),
@@ -210,6 +275,8 @@ fun StatusScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(ReShiftChipShape)
+                                    .clickable { onNavigateToSettings() }
                                     .padding(vertical = 4.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
@@ -287,13 +354,15 @@ fun StatusScreen(
                             modifier = Modifier.weight(1f),
                             title = "Root Access",
                             value = if (viewModel.hasRoot) "Granted" else "Restricted",
-                            color = if (viewModel.hasRoot) SuccessGreen else MaterialTheme.colorScheme.error
+                            color = if (viewModel.hasRoot) SuccessGreen else MaterialTheme.colorScheme.error,
+                            onClick = { activeHelpTopic = ReShiftHelpTopics.RootAccess }
                         )
                         SecurityInfoBox(
                             modifier = Modifier.weight(1f),
                             title = "SELinux",
                             value = if (viewModel.isSelinuxPermissive) "Permissive" else "Enforcing",
-                            color = if (viewModel.isSelinuxPermissive) WarningOrange else SuccessGreen
+                            color = if (viewModel.isSelinuxPermissive) WarningOrange else SuccessGreen,
+                            onClick = { activeHelpTopic = ReShiftHelpTopics.SelinuxPermissive }
                         )
                     }
                 }
@@ -344,6 +413,204 @@ fun StatusScreen(
                     )
                 }
             }
+        }
+    }
+
+    activeHelpTopic?.let { topic ->
+        HelpInfoSheet(
+            topic = topic,
+            onDismiss = { activeHelpTopic = null }
+        )
+    }
+}
+
+@Composable
+private fun BeginnerQuickActionsSection(
+    hasRoot: Boolean,
+    isModuleInstalled: Boolean,
+    hasModuleUpdate: Boolean,
+    isFridaRunning: Boolean,
+    isLoading: Boolean,
+    onToggleMode: () -> Unit,
+    onStartFrida: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenRootHelp: () -> Unit,
+    onOpenMemoryInspector: () -> Unit,
+    onOpenGameDumper: () -> Unit,
+    onOpenHardwareSpoofer: () -> Unit,
+    onOpenToolbox: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Actionable Readiness Banner when something needs attention
+        if (!hasRoot) {
+            ReShiftCard(
+                onClick = onOpenRootHelp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Root Access Required", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Grant root in Magisk/KSU/APatch for Frida & Memory Scan. Tap for help.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        } else if (!isModuleInstalled || hasModuleUpdate) {
+            ReShiftCard(
+                onClick = onOpenSettings,
+                border = BorderStroke(1.dp, WarningOrange.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = WarningOrange)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            if (!isModuleInstalled) "Install ReShift Root Module" else "Module Update Available",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            "Tap to open Settings and install/update the module.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = WarningOrange)
+                }
+            }
+        } else if (!isFridaRunning) {
+            ReShiftCard(
+                onClick = { if (!isLoading) onStartFrida() },
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Frida Service is Stopped", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Tap here to start Frida before dumping or running scripts.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onStartFrida,
+                        enabled = !isLoading,
+                        shape = ReShiftChipShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("Start", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SectionHeader("What would you like to do?")
+            ModeSwitchPill(
+                isBeginnerMode = true,
+                onToggle = onToggleMode
+            )
+        }
+
+        BeginnerTaskCard(
+            title = "Find & Edit Game Values",
+            subtitle = "Search live numbers like Gold, HP, or Ammo (Zero-Frida)",
+            icon = Icons.Default.Memory,
+            tint = MaterialTheme.colorScheme.secondary,
+            onClick = onOpenMemoryInspector
+        )
+        BeginnerTaskCard(
+            title = "AI Game Analysis & Dumper",
+            subtitle = "Auto-detect Unity / Unreal games & let AI build hooks",
+            icon = Icons.Default.AutoAwesome,
+            tint = SuccessGreen,
+            onClick = onOpenGameDumper
+        )
+        BeginnerTaskCard(
+            title = "Hide Device Identity",
+            subtitle = "Spoof phone model, Android ID & hardware fingerprint",
+            icon = Icons.Default.PhoneAndroid,
+            tint = MaterialTheme.colorScheme.primary,
+            onClick = onOpenHardwareSpoofer
+        )
+        BeginnerTaskCard(
+            title = "Frida & Decompiler Toolbox",
+            subtitle = "Inspect APKs, DEX/ELF code, running processes & shell",
+            icon = Icons.Default.Build,
+            tint = WarningOrange,
+            onClick = onOpenToolbox
+        )
+    }
+}
+
+@Composable
+private fun BeginnerTaskCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    ReShiftCard(onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = ReShiftIconBoxShape,
+                color = tint.copy(alpha = 0.14f),
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }
@@ -473,11 +740,26 @@ fun SecurityInfoBox(
     modifier: Modifier = Modifier,
     title: String,
     value: String,
-    color: Color
+    color: Color,
+    onClick: (() -> Unit)? = null
 ) {
-    ReShiftCard(modifier = modifier) {
+    ReShiftCard(modifier = modifier, onClick = onClick) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (onClick != null) {
+                    Icon(
+                        Icons.Outlined.Info,
+                        contentDescription = "Info about $title",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
             Spacer(Modifier.height(4.dp))
             Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = color)
         }

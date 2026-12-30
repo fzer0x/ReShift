@@ -49,6 +49,7 @@ class PatchRepository(
                         lastRuntimeAddressHex = if (obj.has("lastRuntimeAddressHex")) obj.getString("lastRuntimeAddressHex") else null,
                         originalBytesHex = if (obj.has("originalBytesHex")) obj.getString("originalBytesHex") else null,
                         patchBytesHex = obj.optString("patchBytesHex"),
+                        assemblySource = if (obj.has("assemblySource") && !obj.isNull("assemblySource")) obj.getString("assemblySource") else null,
                         status = PatchStatus.UNVERIFIED, // Reset to UNVERIFIED on load for recovery safety
                         targetArch = try { TargetArchitecture.valueOf(obj.optString("targetArch", "ARM64")) } catch (_: Exception) { TargetArchitecture.ARM64 },
                         preset = try { PatchPreset.valueOf(obj.optString("preset", "CUSTOM")) } catch (_: Exception) { PatchPreset.CUSTOM },
@@ -150,6 +151,7 @@ class PatchRepository(
                 obj.put("lastRuntimeAddressHex", p.lastRuntimeAddressHex)
                 obj.put("originalBytesHex", p.originalBytesHex)
                 obj.put("patchBytesHex", p.patchBytesHex)
+                p.assemblySource?.let { obj.put("assemblySource", it) }
                 obj.put("targetArch", p.targetArch.name)
                 obj.put("preset", p.preset.name)
                 p.processId?.let { obj.put("processId", it) }

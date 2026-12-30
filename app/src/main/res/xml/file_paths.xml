@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="logs" path="." />
+    <files-path name="recipes" path="recipes/" />
+    <files-path name="patched_apks" path="patched_apks/" />
 </paths>

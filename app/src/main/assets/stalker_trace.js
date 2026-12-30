@@ -1,18 +1,24 @@
 /**
  * @name Stalker Visualizer
  * @description Real-time Code Flow Tracing & Hot Path Analysis
- * @version 1.0
+ * @version 1.1
  * @author fzer0x
  */
 
 'use strict';
 
 const AGGREGATION_INTERVAL = 1000;
+const MAX_EVENTS_PER_FLUSH = 100;
+const MAX_TRACKED_DEPTH = 24;
+
 let hitMap = {};
 let symbolCache = {};
 let stalkerActive = false;
 let targetModule = null;
-let callStack = [];
+let pendingEvents = [];
+let currentDepth = 0;
+let flushTimer = null;
+let tracedThreadId = null;
 
 function resolveSymbol(address) {
     const addrStr = address.toString();
@@ -37,27 +43,30 @@ function resolveSymbol(address) {
 }
 
 function flushHits() {
-    if (Object.keys(hitMap).length > 0) {
+    if (Object.keys(hitMap).length > 0 || pendingEvents.length > 0) {
         const msg = {
             type: 'stalker_hits',
             hits: hitMap,
-            tree: callStack.slice(-20) // Send recent call tree segments
+            tree: pendingEvents
         };
         send(msg);
         console.log(JSON.stringify(msg));
         hitMap = {};
-        // We don't clear callStack here to keep the tree building on Android side
+        pendingEvents = [];
     }
 }
 
 global.startStalker = function(moduleName) {
     if (stalkerActive) return;
     targetModule = moduleName ? Process.findModuleByName(moduleName) : null;
-    callStack = [];
+    hitMap = {};
+    pendingEvents = [];
+    currentDepth = 0;
+    tracedThreadId = Process.getCurrentThreadId();
 
-    console.log(`[Stalker] Starting trace on thread ${Process.getCurrentThreadId()}`);
+    console.log(`[Stalker] Starting trace on thread ${tracedThreadId}`);
 
-    Stalker.follow(Process.getCurrentThreadId(), {
+    Stalker.follow(tracedThreadId, {
         events: {
             call: true,
             ret: true,
@@ -77,11 +86,27 @@ global.startStalker = function(moduleName) {
                         const addrStr = target.toString();
                         hitMap[addrStr] = (hitMap[addrStr] || 0) + 1;
                         const name = resolveSymbol(target);
-                        callStack.push({ type: 'enter', name: name, addr: addrStr, depth: callStack.length });
+                        if (pendingEvents.length < MAX_EVENTS_PER_FLUSH) {
+                            pendingEvents.push({
+                                type: 'enter',
+                                name: name,
+                                addr: addrStr,
+                                depth: currentDepth
+                            });
+                        }
+                        if (currentDepth < MAX_TRACKED_DEPTH) {
+                            currentDepth++;
+                        }
                     }
                 } else if (type === 'ret') {
-                    if (callStack.length > 0) {
-                        callStack.push({ type: 'exit', depth: callStack.length - 1 });
+                    if (currentDepth > 0) {
+                        currentDepth--;
+                        if (pendingEvents.length < MAX_EVENTS_PER_FLUSH) {
+                            pendingEvents.push({
+                                type: 'exit',
+                                depth: currentDepth
+                            });
+                        }
                     }
                 }
             });
@@ -89,12 +114,23 @@ global.startStalker = function(moduleName) {
     });
 
     stalkerActive = true;
-    setInterval(flushHits, AGGREGATION_INTERVAL);
+    if (flushTimer !== null) {
+        clearInterval(flushTimer);
+    }
+    flushTimer = setInterval(flushHits, AGGREGATION_INTERVAL);
 };
 
 global.stopStalker = function() {
-    Stalker.unfollow(Process.getCurrentThreadId());
+    if (flushTimer !== null) {
+        clearInterval(flushTimer);
+        flushTimer = null;
+    }
+    if (stalkerActive && tracedThreadId !== null) {
+        Stalker.unfollow(tracedThreadId);
+    }
     stalkerActive = false;
+    tracedThreadId = null;
+    currentDepth = 0;
     flushHits();
     console.log('[Stalker] Stopped');
 };

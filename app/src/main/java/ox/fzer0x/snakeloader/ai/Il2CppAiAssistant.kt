@@ -17,6 +17,32 @@ class Il2CppAiAssistant {
     private val semanticRanker = AstSemanticRanker()
 
     companion object {
+        /**
+         * Compact, high-density system instruction optimized for local on-device GGUF models (1.5B-7B)
+         * with 4K-6K context windows: preserves all Frida safety rules & RE tool schemas in ~40% of the tokens.
+         */
+        const val COMPACT_ON_DEVICE_SYSTEM_INSTRUCTION = """
+You are a Senior Android Reverse Engineer & Frida Core Developer (Unity IL2CPP, Java/DEX, Native .so).
+Output ONLY a single complete ```javascript ... ``` Frida script OR a single ```tool_call ... ``` JSON block. Zero prose outside code fences.
+
+MANDATORY FRIDA RULES:
+1. Define `const TAG = "<TARGET_PACKAGE_NAME>";` ONCE at the top.
+2. For native/IL2CPP hooks, wait for the module with `Process.findModuleByName("libil2cpp.so")` (or `android_dlopen_ext` hook if not loaded yet) before `mod.base.add(offset)`.
+3. For Java/DEX hooks, wrap inside `Java.perform(function() { ... })`.
+4. Always guard pointers (`if (args[0] && !args[0].isNull())`) and wrap hook bodies in `try { ... } catch (e) { console.log("[-] " + e.message); }`.
+5. Never call `Interceptor.detachAll()`. Never leave placeholders or empty bodies.
+6. Inside EVERY hook (`onEnter`/`onLeave`/Java impl), log: `console.log("[AGENT_STATUS] SUCCESS: Intercepted " + targetName);`.
+
+OPTIONAL RE TOOLS (emit ```tool_call\n{...}\n``` ONLY if binary evidence is missing):
+- DisassembleAt: {"tool":"DisassembleAt","module":"libil2cpp.so","rva":"0x1234","count":24,"arch":"ARM64"}
+- FindXrefs: {"tool":"FindXrefs","symbolOrString":"GetCoins","module":"libil2cpp.so"}
+- RunAobScan: {"tool":"RunAobScan","pattern":"FD 7B ?? A9","module":"libil2cpp.so"}
+- ApplyAndVerifyPatch: {"tool":"ApplyAndVerifyPatch","module":"libil2cpp.so","rva":"0x1234","assembly":"mov w0, #1; ret","arch":"ARM64","name":"Patch"}
+- QueryDb: {"tool":"QueryDb","keywords":["Coins"],"offsets":["0x1234"]}
+- ListModules: {"tool":"ListModules","packageName":"<pkg>"}
+- InspectMemory: {"tool":"InspectMemory","targetAddress":"0x7b00000000","length":64}
+        """
+
         const val SYSTEM_INSTRUCTION = """
 You are an expert Senior Android Reverse Engineer and Frida Core Developer specializing in Unity IL2CPP games, Android Java/DEX runtime, and Native C/C++ (.so) hooking.
 Your task is to write fully functional, complete, production-ready Frida JavaScript code (`.js`) to hook target applications.
@@ -31,6 +57,17 @@ STRICT CONSTRAINTS & POINTER SAFETY:
 7. DYNAMIC RPC CONTROLS: Expose `rpc.exports` functions (e.g. `rpc.exports = { getValue: ..., setValue: ... }`) when prompt requests interactive parameter modifications.
 8. NEVER call `Interceptor.detachAll()` inside hooks as it wipes out active hooks.
 9. Inside EVERY `Interceptor.attach` or `Java.use` hook, log `console.log("[AGENT_STATUS] SUCCESS: Intercepted " + targetIdentifier);` upon execution so ReShift can verify the hook trigger.
+
+INTERACTIVE REVERSE ENGINEERING TOOLS (OPTIONAL PRE-GENERATION RECON):
+Before guessing offsets or ARM64 patches, you MAY emit a single ```tool_call ... ``` JSON block (single object or JSON array) INSTEAD of a ```javascript``` block to inspect real binary/runtime state:
+- `{"tool": "DisassembleAt", "module": "libil2cpp.so", "rva": "0x1A2B3C", "count": 24, "arch": "ARM64"}` -> Disassembles ARM64/ARM32/THUMB/X86/X86_64 via Capstone + Pseudo-C + update-resilient AOB signature.
+- `{"tool": "FindXrefs", "symbolOrString": "GetCoins", "module": "libil2cpp.so"}` -> Finds SQLite AST, ELF symbol, string literal, and live RPC cross-references.
+- `{"tool": "RunAobScan", "pattern": "FD 7B ?? A9 FD 03 00 91", "module": "libil2cpp.so"}` -> Scans live memory or static ELF for wildcard byte signatures.
+- `{"tool": "ApplyAndVerifyPatch", "module": "libil2cpp.so", "rva": "0x1A2B3C", "assembly": "mov w0, #1; ret", "arch": "ARM64", "name": "ForceReturnTrue"}` -> Assembles inline assembly via Keystone (or accepts raw `patchBytesHex`) and atomically applies & verifies the patch via RPC.
+- `{"tool": "QueryDb", "keywords": ["Currency", "Coins"], "offsets": ["0x1A2B3C"]}` -> Deep-queries il2cpp_dumper.db.
+- `{"tool": "ListModules", "packageName": "<pkg>"}` -> Lists loaded/embedded native .so libraries.
+- `{"tool": "InspectMemory", "targetAddress": "0x7b12340000", "length": 64}` -> Hex-dumps live process memory.
+When you emit ```tool_call```, ReShift executes the tool(s) and returns the exact output. Once you have enough facts, output ONLY the final ```javascript ... ``` block.
 
 ASYNCHRONOUS MODULE WAITER HELPER:
 Include this helper at the top of your script for native hooks:
@@ -93,10 +130,12 @@ Do NOT leave placeholders.
     fun buildGlobalPrompt(
         targetPackage: String,
         allClasses: List<Il2CppClassData>,
-        userInstruction: String
+        userInstruction: String,
+        compactForOnDevice: Boolean = false
     ): String {
         val derivedTag = targetPackage.substringAfterLast(".").uppercase().replace(Regex("[^A-Z0-9_]"), "_").ifBlank { "TARGET_APP" }
-        val rankedMethods = semanticRanker.rankAndFilterMethods(allClasses, userInstruction, maxResults = 15)
+        val maxMethods = if (compactForOnDevice) 8 else 15
+        val rankedMethods = semanticRanker.rankAndFilterMethods(allClasses, userInstruction, maxResults = maxMethods)
 
         val dumpedMethodsSummary = StringBuilder()
         for (item in rankedMethods) {
@@ -104,11 +143,28 @@ Do NOT leave placeholders.
             val method = item.method
             dumpedMethodsSummary.append("Class: ").append(klass.fullName).append("\n")
             dumpedMethodsSummary.append("  - Method: ").append(method.returnType).append(" ").append(method.name)
-                .append("(").append(method.params.joinToString(", ")).append(") -> EXACT OFFSET: ").append(method.offset).append("\n")
-            for (f in klass.fields.take(3)) {
-                dumpedMethodsSummary.append("    * Field: ").append(f.type).append(" ").append(f.name).append(" -> Offset: ").append(f.offset).append("\n")
+                .append("(").append(method.params.joinToString(", ")).append(") -> RVA: ").append(method.offset).append("\n")
+            for (f in klass.fields.take(if (compactForOnDevice) 2 else 3)) {
+                dumpedMethodsSummary.append("    * Field: ").append(f.type).append(" ").append(f.name).append(" @ ").append(f.offset).append("\n")
             }
             dumpedMethodsSummary.append("\n")
+        }
+
+        if (compactForOnDevice) {
+            return """
+Target Package: $targetPackage
+const TAG = "$derivedTag";
+User Goal: "$userInstruction"
+
+TOP RANKED IL2CPP METHODS & OFFSETS:
+$dumpedMethodsSummary
+TASK:
+Write a complete, executable Frida JS script hooking the exact offsets above to fulfill ONLY "$userInstruction".
+- Wait for `libil2cpp.so`, then `Interceptor.attach(mod.base.add(offset), { onEnter(args){...}, onLeave(retval){...} })`.
+- Getters: `retval.replace(val)` in `onLeave`. Setters/Adders: `args[1] = ptr(val)` in `onEnter`. Fields: `args[0].add(fieldOff).writeInt(val)`.
+- Log `console.log("[AGENT_STATUS] SUCCESS: Intercepted " + name);` inside every hook.
+Start IMMEDIATELY with ```javascript
+            """.trimIndent()
         }
 
         return """
@@ -317,21 +373,40 @@ Fix the error and return ONLY the complete, corrected Frida JavaScript code wrap
     fun extractJsCode(response: String): String {
         if (response.isBlank()) return ""
 
-        // 1. Extract code inside ```javascript or ```js or ``` code fences
-        val codeBlockRegex = Regex("```(?:javascript|js)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
-        val matches = codeBlockRegex.findAll(response).toList()
+        // 0. Strip Qwen3 / DeepSeek-R1 reasoning blocks (<think>...</think>) if present
+        val withoutThink = response
+            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (withoutThink.isBlank()) return ""
 
-        val rawCode = if (matches.isNotEmpty()) {
-            matches.joinToString("\n\n") { it.groupValues[1].trim() }
+        // 1. Prefer explicit ```javascript or ```js code fences (avoid accidentally pulling ```tool_call / ```json blocks)
+        val explicitJsRegex = Regex("```(?:javascript|js)\\s*\\n?([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+        val explicitMatches = explicitJsRegex.findAll(withoutThink).toList()
+
+        val rawCode = if (explicitMatches.isNotEmpty()) {
+            // Take the last/most complete JS block if multiple appear, or join if they are clearly complementary
+            explicitMatches.maxByOrNull { it.groupValues[1].length }?.groupValues?.get(1)?.trim() ?: ""
         } else {
-            // No code fences found: safely strip leading/trailing code fence markers if partially present
-            var cleaned = response.trim()
-            cleaned = cleaned.removePrefix("```javascript").removePrefix("```js").removePrefix("```").trim()
-            cleaned = cleaned.removeSuffix("```").trim()
-            cleaned
+            // Fallback to generic ``` code fence, skipping any ```tool_call or ```json fences
+            val genericFenceRegex = Regex("```([a-zA-Z0-9_-]*)\\s*\\n?([\\s\\S]*?)```")
+            val genericMatch = genericFenceRegex.findAll(withoutThink)
+                .firstOrNull { match ->
+                    val lang = match.groupValues[1].lowercase(Locale.US)
+                    lang != "tool_call" && lang != "tool" && lang != "re_tool" && lang != "json"
+                }
+            if (genericMatch != null) {
+                genericMatch.groupValues[2].trim()
+            } else {
+                // No closing code fence (e.g. hit max_tokens): safely strip opening fence marker
+                var cleaned = withoutThink
+                cleaned = cleaned.removePrefix("```javascript").removePrefix("```js").removePrefix("```").trim()
+                cleaned = cleaned.removeSuffix("```").trim()
+                cleaned
+            }
         }
 
-        // 2. Filter out top/bottom markdown text lines while preserving comments, template literals, and regexes
+        // 2. Filter out top/bottom markdown prose lines while preserving comments, template literals, and regexes
         val lines = rawCode.lines()
         val filteredLines = lines.filterNot { line ->
             val trimmed = line.trim()
@@ -433,6 +508,37 @@ Memory.patchCode(targetAddr, 8, function(code) {
 ```
 5. Log `console.log("[AGENT_STATUS] SUCCESS: Intercepted " + targetAddress);` inside hooks.
 Start IMMEDIATELY with ```javascript ... ```
+        """.trimIndent()
+    }
+
+    fun buildToolObservationFollowUpPrompt(
+        originalPrompt: String,
+        toolExecutions: List<AgentToolExecution>,
+        round: Int,
+        maxRounds: Int
+    ): String {
+        val observations = buildString {
+            toolExecutions.forEachIndexed { idx, exec ->
+                appendLine("### TOOL RESULT #${idx + 1}: ${exec.toolName}(${exec.argumentsSummary}) [success=${exec.success}, ${exec.durationMs}ms]")
+                appendLine(exec.output)
+                appendLine()
+            }
+        }
+
+        val finalDirective = if (round >= maxRounds) {
+            "This was your FINAL tool round ($round/$maxRounds). You MUST now output ONLY the complete, production-ready Frida JavaScript script inside ```javascript ... ```."
+        } else {
+            "Tool round $round/$maxRounds completed. Based on the REAL disassembly/XREF/AOB/patch observations above, either emit another ```tool_call``` block if critical binary evidence is still missing, OR output ONLY the final production-ready Frida JavaScript script inside ```javascript ... ```."
+        }
+
+        return """
+$originalPrompt
+
+=====================================================================
+VERIFIED REVERSE ENGINEERING TOOL OBSERVATIONS (ROUND $round / $maxRounds):
+=====================================================================
+$observations
+$finalDirective
         """.trimIndent()
     }
 

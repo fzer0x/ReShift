@@ -456,7 +456,7 @@ console.log('[Snakeloader] Hook names: ' + Object.keys(SCRIPT_REGISTRY.hooks).jo
 
     fun loadScriptFromAssets(fileName: String): FridaScript? {
         return try {
-            val content = context.assets.open(fileName).bufferedReader().use { it.readText() }
+            val content = ox.fzer0x.snakeloader.utils.AssetScriptResolver.readScript(context, fileName)
             FridaScript(
                 name = fileName,
                 content = content,

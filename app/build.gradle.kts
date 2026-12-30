@@ -28,8 +28,8 @@ android {
         applicationId = "ox.fzer0x.snakeloader"
         minSdk = 29
         targetSdk = 35
-        versionCode = 123
-        versionName = "1.2.3"
+        versionCode = 130
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -39,7 +39,9 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags("-O3 -std=c++17")
+                cppFlags("-O3 -DNDEBUG -std=c++17")
+                arguments("-DCMAKE_BUILD_TYPE=Release")
+                targets("reshift_llama", "reshift_spoofer_native", "reshift_asm", "reshift_memscan")
             }
         }
     }
@@ -67,6 +69,12 @@ android {
     }
     buildFeatures {
         compose = true
+        prefab = true
+    }
+    packaging {
+        jniLibs {
+            pickFirsts += "**/libbytehook.so"
+        }
     }
 }
 
@@ -89,6 +97,9 @@ dependencies {
 
     implementation(libs.libsu.core)
     implementation(libs.libsu.service)
+    implementation(libs.bytehook)
+    implementation(libs.apksig)
+    implementation(libs.xz)
 
     compileOnly("io.github.libxposed:api:102.0.0")
     compileOnly("de.robv.android.xposed:api:82")

@@ -36,9 +36,7 @@ class DexParser {
                 }
                 val mappedBuffer = channel.map(FileChannel.MapMode.READ_ONLY, 0, fileSize)
                 mappedBuffer.order(ByteOrder.LITTLE_ENDIAN)
-                val bytes = ByteArray(fileSize.toInt())
-                mappedBuffer.get(bytes)
-                val parsed = parseDexBytes(bytes, dexFileName = dexFile.name)
+                val parsed = parseDexBuffer(mappedBuffer, dexFileName = dexFile.name)
                 if (searchQuery.isNotBlank()) {
                     val q = searchQuery.lowercase()
                     parsed.filter {
@@ -123,15 +121,25 @@ class DexParser {
      */
     fun parseDexBytes(bytes: ByteArray, dexFileName: String = "classes.dex"): List<DexClassData> {
         if (bytes.size < 112) return emptyList()
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        return parseDexBuffer(buffer, dexFileName)
+    }
+
+    /**
+     * Zero-copy parser reading directly from a [ByteBuffer] (e.g., memory-mapped [java.nio.MappedByteBuffer])
+     * without duplicating the full DEX payload onto the JVM heap.
+     */
+    fun parseDexBuffer(sourceBuffer: ByteBuffer, dexFileName: String = "classes.dex"): List<DexClassData> {
+        val buffer = sourceBuffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        val totalSize = buffer.limit()
+        if (totalSize < 112) return emptyList()
 
         // Check DEX magic
-        if (bytes[0] != DEX_MAGIC[0] || bytes[1] != DEX_MAGIC[1] ||
-            bytes[2] != DEX_MAGIC[2] || bytes[3] != DEX_MAGIC[3]) {
+        if (buffer.get(0) != DEX_MAGIC[0] || buffer.get(1) != DEX_MAGIC[1] ||
+            buffer.get(2) != DEX_MAGIC[2] || buffer.get(3) != DEX_MAGIC[3]) {
             Log.w(TAG, "Invalid DEX Magic header in $dexFileName")
             return emptyList()
         }
-
-        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 
         // Read DEX Header
         val stringIdsSize = buffer.getInt(0x38)
@@ -148,13 +156,13 @@ class DexParser {
         val classDefsOff = buffer.getInt(0x64)
 
         // 1. Read String Table
-        val stringTable = parseStringTable(buffer, bytes, stringIdsSize, stringIdsOff)
+        val stringTable = parseStringTable(buffer, stringIdsSize, stringIdsOff)
 
         // 2. Read Type Table
         val typeTable = parseTypeTable(buffer, stringTable, typeIdsSize, typeIdsOff)
 
         // 3. Read Proto Table
-        val protoTable = parseProtoTable(buffer, bytes, stringTable, typeTable, protoIdsSize, protoIdsOff)
+        val protoTable = parseProtoTable(buffer, stringTable, typeTable, protoIdsSize, protoIdsOff)
 
         // 4. Read Field Table
         val fieldTable = parseFieldTable(buffer, stringTable, typeTable, fieldIdsSize, fieldIdsOff)
@@ -165,7 +173,6 @@ class DexParser {
         // 6. Read Class Definitions
         return parseClassDefs(
             buffer = buffer,
-            bytes = bytes,
             stringTable = stringTable,
             typeTable = typeTable,
             fieldTable = fieldTable,
@@ -176,23 +183,37 @@ class DexParser {
         )
     }
 
-    private fun parseStringTable(buffer: ByteBuffer, bytes: ByteArray, size: Int, offset: Int): List<String> {
+    private fun parseStringTable(buffer: ByteBuffer, size: Int, offset: Int): List<String> {
+        val totalSize = buffer.limit()
         val list = ArrayList<String>(size)
         for (i in 0 until size) {
-            val stringOff = buffer.getInt(offset + i * 4)
-            if (stringOff in bytes.indices) {
+            val idOff = offset + i * 4
+            if (idOff < 0 || idOff + 4 > totalSize) {
+                list.add("")
+                continue
+            }
+            val stringOff = buffer.getInt(idOff)
+            if (stringOff in 0 until totalSize) {
                 // Read ULEB128 string length
                 var pos = stringOff
-                val lengthUleb = readUleb128(bytes, pos)
+                val lengthUleb = readUleb128(buffer, pos)
                 pos += lengthUleb.bytesRead
                 
                 // Read MUTF-8 string bytes until null terminator 0x00
                 val start = pos
-                while (pos < bytes.size && bytes[pos] != 0.toByte()) {
+                while (pos < totalSize && buffer.get(pos) != 0.toByte()) {
                     pos++
                 }
-                val strBytes = bytes.copyOfRange(start, pos)
-                list.add(String(strBytes, Charsets.UTF_8))
+                val len = pos - start
+                if (len > 0) {
+                    val strBytes = ByteArray(len)
+                    for (k in 0 until len) {
+                        strBytes[k] = buffer.get(start + k)
+                    }
+                    list.add(String(strBytes, Charsets.UTF_8))
+                } else {
+                    list.add("")
+                }
             } else {
                 list.add("")
             }
@@ -217,15 +238,16 @@ class DexParser {
 
     private fun parseProtoTable(
         buffer: ByteBuffer,
-        bytes: ByteArray,
         strings: List<String>,
         types: List<String>,
         size: Int,
         offset: Int
     ): List<ProtoItem> {
+        val totalSize = buffer.limit()
         val list = ArrayList<ProtoItem>(size)
         for (i in 0 until size) {
             val base = offset + i * 12
+            if (base < 0 || base + 12 > totalSize) break
             val shortyIdx = buffer.getInt(base)
             val returnTypeIdx = buffer.getInt(base + 4)
             val parametersOff = buffer.getInt(base + 8)
@@ -234,10 +256,12 @@ class DexParser {
             val retType = types.getOrElse(returnTypeIdx) { "V" }
             val params = mutableListOf<String>()
 
-            if (parametersOff > 0 && parametersOff in bytes.indices) {
+            if (parametersOff > 0 && parametersOff + 4 <= totalSize) {
                 val paramCount = buffer.getInt(parametersOff)
                 for (p in 0 until paramCount) {
-                    val typeIdx = buffer.getShort(parametersOff + 4 + p * 2).toInt() and 0xffff
+                    val paramOff = parametersOff + 4 + p * 2
+                    if (paramOff + 2 > totalSize) break
+                    val typeIdx = buffer.getShort(paramOff).toInt() and 0xffff
                     params.add(types.getOrElse(typeIdx) { "java.lang.Object" })
                 }
             }
@@ -303,7 +327,6 @@ class DexParser {
 
     private fun parseClassDefs(
         buffer: ByteBuffer,
-        bytes: ByteArray,
         stringTable: List<String>,
         typeTable: List<String>,
         fieldTable: List<FieldItem>,
@@ -312,10 +335,12 @@ class DexParser {
         classDefsOff: Int,
         dexFileName: String
     ): List<DexClassData> {
+        val totalSize = buffer.limit()
         val result = mutableListOf<DexClassData>()
 
         for (i in 0 until classDefsSize) {
             val base = classDefsOff + i * 32
+            if (base < 0 || base + 32 > totalSize) break
             val classIdx = buffer.getInt(base)
             val accessFlagsInt = buffer.getInt(base + 4)
             val superClassIdx = buffer.getInt(base + 8)
@@ -335,10 +360,12 @@ class DexParser {
 
             // Read Interfaces
             val interfaces = mutableListOf<String>()
-            if (interfacesOff > 0 && interfacesOff in bytes.indices) {
+            if (interfacesOff > 0 && interfacesOff + 4 <= totalSize) {
                 val ifaceCount = buffer.getInt(interfacesOff)
                 for (idx in 0 until ifaceCount) {
-                    val ifaceTypeIdx = buffer.getShort(interfacesOff + 4 + idx * 2).toInt() and 0xffff
+                    val ifacePos = interfacesOff + 4 + idx * 2
+                    if (ifacePos + 2 > totalSize) break
+                    val ifaceTypeIdx = buffer.getShort(ifacePos).toInt() and 0xffff
                     interfaces.add(formatDescriptor(typeTable.getOrElse(ifaceTypeIdx) { "java.lang.Object" }))
                 }
             }
@@ -347,23 +374,23 @@ class DexParser {
             val classMethods = mutableListOf<DexMethodData>()
             val classFields = mutableListOf<DexFieldData>()
 
-            if (classDataOff > 0 && classDataOff in bytes.indices) {
+            if (classDataOff > 0 && classDataOff in 0 until totalSize) {
                 var pos = classDataOff
-                val staticFieldsSizeUleb = readUleb128(bytes, pos)
+                val staticFieldsSizeUleb = readUleb128(buffer, pos)
                 pos += staticFieldsSizeUleb.bytesRead
-                val instanceFieldsSizeUleb = readUleb128(bytes, pos)
+                val instanceFieldsSizeUleb = readUleb128(buffer, pos)
                 pos += instanceFieldsSizeUleb.bytesRead
-                val directMethodsSizeUleb = readUleb128(bytes, pos)
+                val directMethodsSizeUleb = readUleb128(buffer, pos)
                 pos += directMethodsSizeUleb.bytesRead
-                val virtualMethodsSizeUleb = readUleb128(bytes, pos)
+                val virtualMethodsSizeUleb = readUleb128(buffer, pos)
                 pos += virtualMethodsSizeUleb.bytesRead
 
                 // Read Static Fields
                 var fieldIdx = 0
                 for (f in 0 until staticFieldsSizeUleb.value) {
-                    val idxDiff = readUleb128(bytes, pos)
+                    val idxDiff = readUleb128(buffer, pos)
                     pos += idxDiff.bytesRead
-                    val flags = readUleb128(bytes, pos)
+                    val flags = readUleb128(buffer, pos)
                     pos += flags.bytesRead
 
                     fieldIdx += idxDiff.value
@@ -385,9 +412,9 @@ class DexParser {
                 // Read Instance Fields
                 fieldIdx = 0
                 for (f in 0 until instanceFieldsSizeUleb.value) {
-                    val idxDiff = readUleb128(bytes, pos)
+                    val idxDiff = readUleb128(buffer, pos)
                     pos += idxDiff.bytesRead
-                    val flags = readUleb128(bytes, pos)
+                    val flags = readUleb128(buffer, pos)
                     pos += flags.bytesRead
 
                     fieldIdx += idxDiff.value
@@ -409,11 +436,11 @@ class DexParser {
                 // Read Direct Methods
                 var methodIdx = 0
                 for (m in 0 until directMethodsSizeUleb.value) {
-                    val idxDiff = readUleb128(bytes, pos)
+                    val idxDiff = readUleb128(buffer, pos)
                     pos += idxDiff.bytesRead
-                    val flags = readUleb128(bytes, pos)
+                    val flags = readUleb128(buffer, pos)
                     pos += flags.bytesRead
-                    val codeOff = readUleb128(bytes, pos)
+                    val codeOff = readUleb128(buffer, pos)
                     pos += codeOff.bytesRead
 
                     methodIdx += idxDiff.value
@@ -423,7 +450,6 @@ class DexParser {
 
                         val dalvikRes = parseDalvikBytecode(
                             buffer = buffer,
-                            bytes = bytes,
                             codeOff = codeOff.value,
                             className = formattedFullName,
                             methodName = item.name,
@@ -460,11 +486,11 @@ class DexParser {
                 // Read Virtual Methods
                 methodIdx = 0
                 for (m in 0 until virtualMethodsSizeUleb.value) {
-                    val idxDiff = readUleb128(bytes, pos)
+                    val idxDiff = readUleb128(buffer, pos)
                     pos += idxDiff.bytesRead
-                    val flags = readUleb128(bytes, pos)
+                    val flags = readUleb128(buffer, pos)
                     pos += flags.bytesRead
-                    val codeOff = readUleb128(bytes, pos)
+                    val codeOff = readUleb128(buffer, pos)
                     pos += codeOff.bytesRead
 
                     methodIdx += idxDiff.value
@@ -474,7 +500,6 @@ class DexParser {
 
                         val dalvikRes = parseDalvikBytecode(
                             buffer = buffer,
-                            bytes = bytes,
                             codeOff = codeOff.value,
                             className = formattedFullName,
                             methodName = item.name,
@@ -535,14 +560,15 @@ class DexParser {
 
     private data class Uleb128Result(val value: Int, val bytesRead: Int)
 
-    private fun readUleb128(bytes: ByteArray, offset: Int): Uleb128Result {
+    private fun readUleb128(buffer: ByteBuffer, offset: Int): Uleb128Result {
+        val totalSize = buffer.limit()
         var result = 0
         var count = 0
         var cur: Int
         var pos = offset
         do {
-            if (pos >= bytes.size) break
-            cur = bytes[pos++].toInt() and 0xff
+            if (pos < 0 || pos >= totalSize) break
+            cur = buffer.get(pos++).toInt() and 0xff
             result = result or ((cur and 0x7f) shl (count * 7))
             count++
         } while (cur and 0x80 != 0 && count < 5)
@@ -655,7 +681,6 @@ $access $returnType $methodName($paramsWithNames) {
 
     private fun parseDalvikBytecode(
         buffer: ByteBuffer,
-        bytes: ByteArray,
         codeOff: Int,
         className: String,
         methodName: String,
@@ -667,7 +692,8 @@ $access $returnType $methodName($paramsWithNames) {
         fieldTable: List<FieldItem>,
         methodTable: List<MethodItem>
     ): DalvikCodeResult {
-        if (codeOff <= 0 || codeOff + 16 > bytes.size) {
+        val totalSize = buffer.limit()
+        if (codeOff <= 0 || codeOff + 16 > totalSize) {
             return DalvikCodeResult(
                 smaliCode = generateSmaliStub(className, methodName, accessFlags, returnType, paramTypes),
                 javaCode = generateJavaDecompiledCode(className, methodName, accessFlags, returnType, paramTypes),
@@ -678,7 +704,7 @@ $access $returnType $methodName($paramsWithNames) {
         val registersSize = buffer.getShort(codeOff).toInt() and 0xffff
         val insnsSize = buffer.getInt(codeOff + 12)
 
-        if (insnsSize <= 0 || codeOff + 16 + (insnsSize * 2) > bytes.size) {
+        if (insnsSize <= 0 || codeOff + 16 + (insnsSize * 2) > totalSize) {
             return DalvikCodeResult(
                 smaliCode = generateSmaliStub(className, methodName, accessFlags, returnType, paramTypes),
                 javaCode = generateJavaDecompiledCode(className, methodName, accessFlags, returnType, paramTypes),
@@ -707,7 +733,7 @@ $access $returnType $methodName($paramsWithNames) {
 
         while (pc < insnsSize) {
             val insnOff = insnsBase + (pc * 2)
-            if (insnOff + 2 > bytes.size) break
+            if (insnOff + 2 > totalSize) break
 
             val unit0 = buffer.getShort(insnOff).toInt() and 0xffff
             val opcode = unit0 and 0xff
@@ -744,7 +770,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 1
                 }
                 0x13 -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val literal = buffer.getShort(insnOff + 2).toInt()
                         smaliSb.append("    const/16 v$regAA, $literal\n")
                         javaSb.append("    int v$regAA = $literal;\n")
@@ -754,7 +780,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 0x14 -> {
-                    if (insnOff + 6 <= bytes.size) {
+                    if (insnOff + 6 <= totalSize) {
                         val literal = buffer.getInt(insnOff + 2)
                         smaliSb.append("    const v$regAA, $literal\n")
                         javaSb.append("    int v$regAA = $literal;\n")
@@ -764,7 +790,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 3
                 }
                 0x1a -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val strIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val str = stringTable.getOrElse(strIdx) { "str_$strIdx" }
                         stringVars[regAA] = "\"$str\""
@@ -776,7 +802,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 0x1b -> {
-                    if (insnOff + 6 <= bytes.size) {
+                    if (insnOff + 6 <= totalSize) {
                         val strIdx = buffer.getInt(insnOff + 2)
                         val str = stringTable.getOrElse(strIdx) { "str_$strIdx" }
                         stringVars[regAA] = "\"$str\""
@@ -788,7 +814,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 3
                 }
                 0x1c -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val typeIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val typeName = formatDescriptor(typeTable.getOrElse(typeIdx) { "Ljava/lang/Object;" })
                         smaliSb.append("    const-class v$regAA, L${typeName.replace('.', '/')};\n")
@@ -799,7 +825,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 0x1f -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val typeIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val typeName = formatDescriptor(typeTable.getOrElse(typeIdx) { "Ljava/lang/Object;" })
                         smaliSb.append("    check-cast v$regAA, $typeName\n")
@@ -810,7 +836,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 0x22 -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val typeIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val typeName = formatDescriptor(typeTable.getOrElse(typeIdx) { "Ljava/lang/Object;" })
                         smaliSb.append("    new-instance v$regAA, L${typeName.replace('.', '/')};\n")
@@ -832,7 +858,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 1
                 }
                 in 0x32..0x37 -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val offset = buffer.getShort(insnOff + 2).toInt()
                         val mnem = when (opcode) {
                             0x32 -> "if-eq"
@@ -858,7 +884,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 in 0x38..0x3d -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val offset = buffer.getShort(insnOff + 2).toInt()
                         val mnem = when (opcode) {
                             0x38 -> "if-eqz"
@@ -884,7 +910,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 in 0x52..0x5f -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val fieldIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val fieldItem = fieldTable.getOrNull(fieldIdx)
                         val fieldName = fieldItem?.name ?: "field$fieldIdx"
@@ -902,7 +928,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 in 0x60..0x6d -> {
-                    if (insnOff + 4 <= bytes.size) {
+                    if (insnOff + 4 <= totalSize) {
                         val fieldIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val fieldItem = fieldTable.getOrNull(fieldIdx)
                         val fieldName = fieldItem?.name ?: "field$fieldIdx"
@@ -920,7 +946,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 2
                 }
                 0x6e, 0x6f, 0x70, 0x71, 0x72 -> {
-                    if (insnOff + 6 <= bytes.size) {
+                    if (insnOff + 6 <= totalSize) {
                         val methIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val count = (unit0 shr 12) and 0x0f
                         val unit2 = buffer.getShort(insnOff + 4).toInt() and 0xffff
@@ -973,7 +999,7 @@ $access $returnType $methodName($paramsWithNames) {
                     pc += 3
                 }
                 0x74, 0x75, 0x76, 0x77, 0x78 -> {
-                    if (insnOff + 6 <= bytes.size) {
+                    if (insnOff + 6 <= totalSize) {
                         val methIdx = buffer.getShort(insnOff + 2).toInt() and 0xffff
                         val count = regAA
                         val startReg = buffer.getShort(insnOff + 4).toInt() and 0xffff

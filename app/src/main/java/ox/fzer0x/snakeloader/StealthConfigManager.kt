@@ -14,6 +14,9 @@ class StealthConfigManager(private val context: Context, private val settings: S
         const val DEFAULT_FRIDA_SERVER = "frida-server"
         const val DEFAULT_FRIDA_INJECT = "frida-inject"
         const val DEFAULT_FRIDA_CLI = "frida"
+        const val DEFAULT_FRIDA_PORT = 27042
+        const val DEFAULT_RPC_PORT = 27043
+        const val DEFAULT_RPC_SOCKET_NAME = "reshift_rpc_ipc"
     }
 
     fun getBinaryName(default: String): String {
@@ -48,7 +51,7 @@ class StealthConfigManager(private val context: Context, private val settings: S
     }
 
     fun getActivePort(): Int {
-        if (!settings.isStealthModeEnabled) return 27042
+        if (!settings.isStealthModeEnabled) return DEFAULT_FRIDA_PORT
         
         var port = settings.randomizedPort
         if (port == 0) {
@@ -58,6 +61,35 @@ class StealthConfigManager(private val context: Context, private val settings: S
         }
         return port
     }
+
+    fun getActiveRpcPort(): Int {
+        if (!settings.isStealthModeEnabled) return DEFAULT_RPC_PORT
+
+        val serverPort = getActivePort()
+        var rpcPort = settings.randomizedRpcPort
+        if (rpcPort == 0 || rpcPort == serverPort) {
+            do {
+                rpcPort = (30000..60000).random()
+            } while (rpcPort == serverPort)
+            settings.randomizedRpcPort = rpcPort
+            Log.d(TAG, "Generated new stealth RPC port: $rpcPort")
+        }
+        return rpcPort
+    }
+
+    fun getActiveRpcSocketName(): String {
+        if (!settings.isStealthModeEnabled) return DEFAULT_RPC_SOCKET_NAME
+        var name = settings.rpcAbstractSocketName
+        if (name.isBlank()) {
+            val chars = ('a'..'z') + ('0'..'9')
+            val suffix = (1..8).map { chars.random() }.joinToString("")
+            name = "rs_ipc_$suffix"
+            settings.rpcAbstractSocketName = name
+        }
+        return name
+    }
+
+    fun isUnixAbstractRpcEnabled(): Boolean = settings.useUnixAbstractRpc
 
     fun getBasePath(): String {
         return if (settings.isStealthModeEnabled) BASE_STEALTH_PATH else LEGACY_BASE_PATH
@@ -82,6 +114,7 @@ class StealthConfigManager(private val context: Context, private val settings: S
             val isStealth = settings.isStealthModeEnabled
             val serverName = getBinaryName(DEFAULT_FRIDA_SERVER)
             val port = getActivePort()
+            val rpcPort = getActiveRpcPort()
             val basePath = getBasePath()
             
             val config = """
@@ -89,14 +122,26 @@ class StealthConfigManager(private val context: Context, private val settings: S
                 STEALTH_MODE=${if (isStealth) 1 else 0}
                 FRIDA_SERVER_NAME="$serverName"
                 FRIDA_PORT=$port
+                FRIDA_RPC_PORT=$rpcPort
                 FRIDA_PATH="$basePath/$serverName"
             """.trimIndent()
             
             val tempFile = File(context.cacheDir, "stealth_config.sh")
             tempFile.writeText(config)
-            
-            ShellExecutor.executeSimple("mkdir -p $BASE_STEALTH_PATH && cp ${tempFile.absolutePath} $BASE_STEALTH_PATH/config.sh && chmod 644 $BASE_STEALTH_PATH/config.sh", useRoot = true)
-            ShellExecutor.executeSimple("mkdir -p $LEGACY_BASE_PATH && cp ${tempFile.absolutePath} $LEGACY_BASE_PATH/config.sh && chmod 644 $LEGACY_BASE_PATH/config.sh", useRoot = true)
+
+            ShellExecutor.executeSimple(
+                "mkdir -p $BASE_STEALTH_PATH && chmod 700 $BASE_STEALTH_PATH && cp ${tempFile.absolutePath} $BASE_STEALTH_PATH/config.sh && chmod 600 $BASE_STEALTH_PATH/config.sh",
+                useRoot = true
+            )
+            if (isStealth) {
+                // Remove legacy /data/local/tmp leak when stealth mode is active
+                ShellExecutor.executeSimple("rm -f $LEGACY_BASE_PATH/config.sh", useRoot = true)
+            } else {
+                ShellExecutor.executeSimple(
+                    "mkdir -p $LEGACY_BASE_PATH && cp ${tempFile.absolutePath} $LEGACY_BASE_PATH/config.sh && chmod 600 $LEGACY_BASE_PATH/config.sh",
+                    useRoot = true
+                )
+            }
             tempFile.delete()
             
             Log.d(TAG, "Config updated (Stealth=$isStealth): $serverName on port $port at $basePath")

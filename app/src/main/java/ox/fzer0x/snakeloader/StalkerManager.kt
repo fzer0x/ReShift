@@ -1,6 +1,7 @@
 package ox.fzer0x.snakeloader
 
-import androidx.compose.runtime.mutableStateMapOf
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 
@@ -19,48 +20,143 @@ data class StalkerNode(
 )
 
 class StalkerManager {
-    private val _hitCounts = mutableStateMapOf<String, Int>()
-    private val _symbolCache = mutableStateMapOf<String, String>()
-    
+    companion object {
+        private const val MAX_HOT_PATHS = 20
+        private const val MAX_CALL_TREE_NODES = 150
+        private const val MAX_DISPLAY_DEPTH = 12
+    }
+
+    private val lock = Any()
+    private val _hitCounts = mutableMapOf<String, Int>()
+    private val _symbolCache = mutableMapOf<String, String>()
+    private val _rootNodes = mutableListOf<StalkerNode>()
+    private val _activeStack = ArrayDeque<StalkerNode>()
+
     val hotPaths = mutableStateListOf<StalkerHit>()
     val callTree = mutableStateListOf<StalkerNode>()
     var isActive = mutableStateOf(false)
 
-    fun addHits(hits: Map<String, Int>, tree: List<Map<String, Any>>? = null) {
-        hits.forEach { (addr, count) ->
-            val current = _hitCounts[addr] ?: 0
-            _hitCounts[addr] = current + count
+    private fun runOnMain(block: () -> Unit) {
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            block()
+        } else {
+            Handler(mainLooper).post(block)
         }
-        
-        tree?.let { updateCallTree(it) }
-        updateHotPaths()
     }
 
-    private fun updateCallTree(segments: List<Map<String, Any>>) {
-        segments.forEach { segment ->
-            if (segment["type"] == "enter") {
-                val node = StalkerNode(
-                    name = segment["name"] as? String ?: "Unknown",
-                    address = segment["addr"] as? String ?: "",
-                    depth = (segment["depth"] as? Number)?.toInt() ?: 0
-                )
-                if (callTree.size > 100) callTree.removeAt(0)
-                callTree.add(node)
+    fun addHits(hits: Map<String, Int>, tree: List<Map<String, Any>>? = null) {
+        val hotPathSnapshot: List<StalkerHit>
+        val callTreeSnapshot: List<StalkerNode>?
+
+        synchronized(lock) {
+            hits.forEach { (addr, count) ->
+                val current = _hitCounts[addr] ?: 0
+                _hitCounts[addr] = current + count
+            }
+
+            callTreeSnapshot = tree?.let { segments ->
+                updateCallTreeLocked(segments)
+                flattenCallTreeLocked()
+            }
+            hotPathSnapshot = computeHotPathsLocked()
+        }
+
+        runOnMain {
+            hotPaths.clear()
+            hotPaths.addAll(hotPathSnapshot)
+            if (callTreeSnapshot != null) {
+                callTree.clear()
+                callTree.addAll(callTreeSnapshot)
             }
         }
     }
 
-    fun updateSymbol(address: String, name: String) {
-        _symbolCache[address] = name
+    private fun updateCallTreeLocked(segments: List<Map<String, Any>>) {
+        segments.forEach { segment ->
+            when (segment["type"]) {
+                "enter" -> {
+                    val rawDepth = (segment["depth"] as? Number)?.toInt() ?: _activeStack.size
+                    val clampedDepth = rawDepth.coerceIn(0, MAX_DISPLAY_DEPTH)
+                    val addr = segment["addr"] as? String ?: ""
+                    val name = segment["name"] as? String ?: _symbolCache[addr] ?: "Unknown"
+
+                    if (addr.isNotEmpty() && name != "Unknown") {
+                        _symbolCache.putIfAbsent(addr, name)
+                    }
+
+                    // Align stack with reported depth when possible
+                    while (_activeStack.size > clampedDepth && _activeStack.isNotEmpty()) {
+                        _activeStack.removeLast()
+                    }
+
+                    val node = StalkerNode(
+                        name = name,
+                        address = addr,
+                        depth = _activeStack.size.coerceAtMost(MAX_DISPLAY_DEPTH)
+                    )
+
+                    if (_activeStack.isEmpty()) {
+                        _rootNodes.add(node)
+                    } else {
+                        _activeStack.last().children.add(node)
+                    }
+                    _activeStack.addLast(node)
+
+                    // Prevent unbounded root growth
+                    while (_rootNodes.size > MAX_CALL_TREE_NODES) {
+                        val removed = _rootNodes.removeAt(0)
+                        if (_activeStack.firstOrNull() === removed) {
+                            _activeStack.clear()
+                        }
+                    }
+                }
+                "exit" -> {
+                    if (_activeStack.isNotEmpty()) {
+                        _activeStack.removeLast()
+                    }
+                }
+            }
+        }
     }
 
-    private fun updateHotPaths() {
-        val totalHits = _hitCounts.values.sum().toFloat()
-        if (totalHits == 0f) return
+    private fun flattenCallTreeLocked(): List<StalkerNode> {
+        val result = ArrayList<StalkerNode>(MAX_CALL_TREE_NODES)
+        fun visit(node: StalkerNode) {
+            result.add(node)
+            for (child in node.children) {
+                visit(child)
+            }
+        }
+        for (root in _rootNodes) {
+            visit(root)
+        }
+        return if (result.size > MAX_CALL_TREE_NODES) {
+            result.subList(result.size - MAX_CALL_TREE_NODES, result.size).toList()
+        } else {
+            result
+        }
+    }
 
-        val sorted = _hitCounts.toList()
+    fun updateSymbol(address: String, name: String) {
+        val hotPathSnapshot: List<StalkerHit>
+        synchronized(lock) {
+            _symbolCache[address] = name
+            hotPathSnapshot = computeHotPathsLocked()
+        }
+        runOnMain {
+            hotPaths.clear()
+            hotPaths.addAll(hotPathSnapshot)
+        }
+    }
+
+    private fun computeHotPathsLocked(): List<StalkerHit> {
+        val totalHits = _hitCounts.values.sum().toFloat()
+        if (totalHits <= 0f) return emptyList()
+
+        return _hitCounts.toList()
             .sortedByDescending { it.second }
-            .take(20)
+            .take(MAX_HOT_PATHS)
             .map { (addr, count) ->
                 StalkerHit(
                     address = addr,
@@ -69,15 +165,19 @@ class StalkerManager {
                     percentage = count / totalHits
                 )
             }
-
-        hotPaths.clear()
-        hotPaths.addAll(sorted)
     }
 
     fun reset() {
-        _hitCounts.clear()
-        _symbolCache.clear()
-        hotPaths.clear()
-        isActive.value = false
+        synchronized(lock) {
+            _hitCounts.clear()
+            _symbolCache.clear()
+            _rootNodes.clear()
+            _activeStack.clear()
+        }
+        runOnMain {
+            hotPaths.clear()
+            callTree.clear()
+            isActive.value = false
+        }
     }
 }

@@ -11,6 +11,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -19,6 +23,15 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
+
+data class GgufDownloadState(
+    val activeFileName: String? = null,
+    val isDownloading: Boolean = false,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val lastCompletedFile: String? = null,
+    val error: String? = null
+)
 
 data class OllamaPullProgress(
     val status: String? = null,
@@ -42,6 +55,9 @@ class ModelDownloadService : Service() {
         const val EXTRA_MODEL_NAME = "extra_model_name"
         const val EXTRA_DOWNLOAD_URL = "extra_download_url"
         const val EXTRA_FILENAME = "extra_filename"
+
+        private val _downloadState = MutableStateFlow(GgufDownloadState())
+        val downloadState: StateFlow<GgufDownloadState> = _downloadState.asStateFlow()
     }
 
     private val gson = Gson()
@@ -112,7 +128,7 @@ class ModelDownloadService : Service() {
         }
     }
 
-    private suspend fun downloadDirectGguf(downloadUrl: String, fileName: String) = withContext(Dispatchers.IO) {
+    private suspend fun downloadDirectGguf(downloadUrl: String, fileName: String): Unit = withContext(Dispatchers.IO) {
         val notificationManager = getSystemService(NotificationManager::class.java)
         val notifBuilder = NotificationCompat.Builder(this@ModelDownloadService, CHANNEL_ID)
             .setContentTitle("Downloading GGUF Model")
@@ -121,7 +137,21 @@ class ModelDownloadService : Service() {
 
         val modelsDir = File(filesDir, "models")
         if (!modelsDir.exists()) modelsDir.mkdirs()
-        val outputFile = File(modelsDir, fileName)
+        val finalFile = File(modelsDir, fileName)
+        val partFile = File(modelsDir, "$fileName.part")
+
+        // Remove any previously truncated/corrupted final .gguf before starting a clean download
+        if (finalFile.exists() && (!OnDeviceLlmEngine.isValidGgufHeader(finalFile) || finalFile.length() < OnDeviceLlmEngine.MIN_VALID_GGUF_BYTES)) {
+            finalFile.delete()
+        }
+
+        val existingPartBytes = if (partFile.exists() && partFile.length() > 0L) partFile.length() else 0L
+        _downloadState.value = GgufDownloadState(
+            activeFileName = fileName,
+            isDownloading = true,
+            downloadedBytes = existingPartBytes,
+            totalBytes = 0L
+        )
 
         var currentUrl = downloadUrl
         var connection: HttpURLConnection? = null
@@ -134,8 +164,11 @@ class ModelDownloadService : Service() {
                 connection = url.openConnection() as HttpURLConnection
                 connection.connectTimeout = 30000
                 connection.readTimeout = 60000
-                connection.instanceFollowRedirects = true
+                connection.instanceFollowRedirects = false
                 connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile; ReShift)")
+                if (existingPartBytes > 0L) {
+                    connection.setRequestProperty("Range", "bytes=$existingPartBytes-")
+                }
 
                 if (connection is HttpsURLConnection) {
                     connection.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
@@ -153,7 +186,21 @@ class ModelDownloadService : Service() {
                     }
                 }
 
+                if (responseCode == 416 && existingPartBytes > 0L) {
+                    // Range not satisfiable (stale .part file larger than remote): delete and restart from 0
+                    Log.w(TAG, "HTTP 416 for $fileName.part; resetting partial file.")
+                    partFile.delete()
+                    connection.disconnect()
+                    downloadDirectGguf(downloadUrl, fileName)
+                    return@withContext
+                }
+
                 if (responseCode !in 200..299) {
+                    _downloadState.value = GgufDownloadState(
+                        activeFileName = null,
+                        isDownloading = false,
+                        error = "HTTP Error $responseCode"
+                    )
                     updateFinishedNotification(notificationManager, notifBuilder, "HTTP Error $responseCode", success = false)
                     return@withContext
                 }
@@ -162,49 +209,122 @@ class ModelDownloadService : Service() {
             }
 
             val nonNullConn = connection ?: run {
+                _downloadState.value = GgufDownloadState(isDownloading = false, error = "Connection failed")
                 updateFinishedNotification(notificationManager, notifBuilder, "Connection failed", success = false)
                 return@withContext
             }
 
-            val fileLength = nonNullConn.contentLengthLong
-            val input = nonNullConn.inputStream
-            val output = FileOutputStream(outputFile)
+            val isResuming = nonNullConn.responseCode == 206 && existingPartBytes > 0L
+            val contentLength = nonNullConn.contentLengthLong
+            val expectedTotalBytes = when {
+                isResuming && contentLength > 0L -> existingPartBytes + contentLength
+                !isResuming && contentLength > 0L -> contentLength
+                else -> -1L
+            }
 
+            val startOffset = if (isResuming) existingPartBytes else 0L
+            if (!isResuming && partFile.exists()) {
+                partFile.delete()
+            }
+
+            var totalRead = startOffset
             val buffer = ByteArray(32768)
-            var totalRead = 0L
-            var count: Int
+            var count = 0
             var lastUpdate = 0L
 
-            while (input.read(buffer).also { count = it } != -1) {
-                output.write(buffer, 0, count)
-                totalRead += count
+            nonNullConn.inputStream.use { input ->
+                FileOutputStream(partFile, isResuming).use { output ->
+                    while (isActive && input.read(buffer).also { count = it } != -1) {
+                        output.write(buffer, 0, count)
+                        totalRead += count
 
-                val now = System.currentTimeMillis()
-                if (now - lastUpdate > 800) {
-                    lastUpdate = now
-                    val downloadedMb = totalRead / (1024 * 1024)
-                    if (fileLength > 0) {
-                        val totalMb = fileLength / (1024 * 1024)
-                        val percent = ((totalRead.toDouble() / fileLength.toDouble()) * 100).toInt()
-                        notifBuilder.setContentText("$fileName ($downloadedMb / $totalMb MB - $percent%)")
-                        notifBuilder.setProgress(100, percent, false)
-                    } else {
-                        notifBuilder.setContentText("$fileName ($downloadedMb MB downloaded)")
-                        notifBuilder.setProgress(100, 0, true)
+                        val now = System.currentTimeMillis()
+                        if (now - lastUpdate > 800) {
+                            lastUpdate = now
+                            _downloadState.value = GgufDownloadState(
+                                activeFileName = fileName,
+                                isDownloading = true,
+                                downloadedBytes = totalRead,
+                                totalBytes = expectedTotalBytes.coerceAtLeast(0L)
+                            )
+                            val downloadedMb = totalRead / (1024 * 1024)
+                            if (expectedTotalBytes > 0L) {
+                                val totalMb = expectedTotalBytes / (1024 * 1024)
+                                val percent = ((totalRead.toDouble() / expectedTotalBytes.toDouble()) * 100).toInt().coerceIn(0, 100)
+                                notifBuilder.setContentText("$fileName ($downloadedMb / $totalMb MB - $percent%)")
+                                notifBuilder.setProgress(100, percent, false)
+                            } else {
+                                notifBuilder.setContentText("$fileName ($downloadedMb MB downloaded)")
+                                notifBuilder.setProgress(100, 0, true)
+                            }
+                            notificationManager?.notify(NOTIFICATION_ID, notifBuilder.build())
+                        }
                     }
-                    notificationManager?.notify(NOTIFICATION_ID, notifBuilder.build())
+                    output.flush()
                 }
             }
 
-            output.flush()
-            output.close()
-            input.close()
+            // Strict integrity verification BEFORE promoting .part -> .gguf
+            val lengthMatches = if (expectedTotalBytes > 0L) {
+                partFile.length() == expectedTotalBytes
+            } else {
+                partFile.length() >= OnDeviceLlmEngine.MIN_VALID_GGUF_BYTES
+            }
+            val headerValid = OnDeviceLlmEngine.isValidGgufHeader(partFile)
 
-            updateFinishedNotification(notificationManager, notifBuilder, "Saved to ${outputFile.name} (${outputFile.length() / (1024*1024)} MB)", success = true)
+            if (!isActive || !lengthMatches || !headerValid) {
+                val downloadedMb = partFile.length() / (1024 * 1024)
+                val expectedMb = if (expectedTotalBytes > 0L) expectedTotalBytes / (1024 * 1024) else -1L
+                val reason = when {
+                    !isActive -> "Download cancelled ($downloadedMb MB saved as .part for resume)"
+                    !lengthMatches -> "Download incomplete ($downloadedMb / $expectedMb MB)"
+                    else -> "Downloaded file failed GGUF header verification"
+                }
+                Log.w(TAG, "Refusing to promote $fileName.part: $reason")
+                if (!headerValid && partFile.exists()) {
+                    partFile.delete()
+                }
+                _downloadState.value = GgufDownloadState(
+                    activeFileName = null,
+                    isDownloading = false,
+                    downloadedBytes = if (partFile.exists()) partFile.length() else 0L,
+                    totalBytes = expectedTotalBytes.coerceAtLeast(0L),
+                    error = reason
+                )
+                updateFinishedNotification(notificationManager, notifBuilder, reason, success = false)
+                return@withContext
+            }
+
+            if (finalFile.exists()) finalFile.delete()
+            val promoted = partFile.renameTo(finalFile)
+            if (!promoted) {
+                throw IllegalStateException("Failed to finalize ${partFile.name} -> ${finalFile.name}")
+            }
+
+            _downloadState.value = GgufDownloadState(
+                activeFileName = null,
+                isDownloading = false,
+                downloadedBytes = finalFile.length(),
+                totalBytes = finalFile.length(),
+                lastCompletedFile = finalFile.name
+            )
+            updateFinishedNotification(
+                notificationManager,
+                notifBuilder,
+                "Verified & saved ${finalFile.name} (${finalFile.length() / (1024 * 1024)} MB)",
+                success = true
+            )
 
         } catch (e: Exception) {
-            Log.e(TAG, "GGUF download failed", e)
-            updateFinishedNotification(notificationManager, notifBuilder, "Download Error: ${e.message}", success = false)
+            Log.e(TAG, "GGUF download failed/aborted", e)
+            val errMsg = if (e is CancellationException) "Download cancelled" else "Download Error: ${e.message}"
+            _downloadState.value = GgufDownloadState(
+                activeFileName = null,
+                isDownloading = false,
+                downloadedBytes = if (partFile.exists()) partFile.length() else 0L,
+                error = errMsg
+            )
+            updateFinishedNotification(notificationManager, notifBuilder, errMsg, success = false)
         } finally {
             connection?.disconnect()
             stopForegroundCompat()

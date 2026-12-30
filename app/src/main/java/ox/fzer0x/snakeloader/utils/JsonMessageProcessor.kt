@@ -3,6 +3,9 @@ package ox.fzer0x.snakeloader.utils
 import com.google.gson.Gson
 import ox.fzer0x.snakeloader.DynamicUiManager
 import ox.fzer0x.snakeloader.StalkerManager
+import ox.fzer0x.snakeloader.decompiler.JniNativeMapping
+import ox.fzer0x.snakeloader.decompiler.RuntimeUnpackRegistry
+import ox.fzer0x.snakeloader.decompiler.UnpackedDexArtifact
 
 object JsonMessageProcessor {
     private const val TAG = "JsonMessageProcessor"
@@ -50,6 +53,56 @@ object JsonMessageProcessor {
                         stalkerManager.updateSymbol(addr, name)
                         true
                     } else false
+                }
+                "jni_register_native" -> {
+                    val pkg = map["packageName"] as? String ?: ""
+                    val className = map["className"] as? String ?: return false
+                    val methodName = map["methodName"] as? String ?: return false
+                    val signature = map["signature"] as? String ?: "()V"
+                    val moduleName = map["moduleName"] as? String ?: "unknown.so"
+                    val rvaHex = map["rvaHex"] as? String ?: "0x0"
+                    val fnPtrHex = map["fnPtrHex"] as? String ?: ""
+                    val symbolName = map["symbolName"] as? String ?: ""
+                    val ts = (map["timestamp"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                    RuntimeUnpackRegistry.recordJniMapping(
+                        JniNativeMapping(
+                            packageName = pkg,
+                            className = className,
+                            methodName = methodName,
+                            signature = signature,
+                            moduleName = moduleName,
+                            rvaHex = rvaHex,
+                            fnPtrHex = fnPtrHex,
+                            symbolName = symbolName,
+                            timestamp = ts
+                        )
+                    )
+                    true
+                }
+                "dex_unpacked" -> {
+                    val pkg = map["packageName"] as? String ?: ""
+                    val fileName = map["fileName"] as? String ?: return false
+                    val filePath = map["filePath"] as? String ?: return false
+                    val sizeBytes = (map["sizeBytes"] as? Number)?.toLong() ?: 0L
+                    val magic = map["magic"] as? String ?: "dex"
+                    val source = map["source"] as? String ?: "Runtime"
+                    val classCount = (map["classCount"] as? Number)?.toInt() ?: 0
+                    val baseAddress = map["baseAddress"] as? String ?: ""
+                    val ts = (map["timestamp"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                    RuntimeUnpackRegistry.recordUnpackedDex(
+                        UnpackedDexArtifact(
+                            packageName = pkg,
+                            fileName = fileName,
+                            remotePath = filePath,
+                            sizeBytes = sizeBytes,
+                            magic = magic,
+                            source = source,
+                            classCount = classCount,
+                            baseAddress = baseAddress,
+                            timestamp = ts
+                        )
+                    )
+                    true
                 }
                 else -> false
             }

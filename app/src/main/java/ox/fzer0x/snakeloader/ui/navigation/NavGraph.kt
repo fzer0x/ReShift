@@ -17,10 +17,14 @@ import ox.fzer0x.snakeloader.spoofer.DeviceSpooferManager
 import ox.fzer0x.snakeloader.CodeShareApiService
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.GitHubApiService
+import ox.fzer0x.snakeloader.RpcBridge
 import ox.fzer0x.snakeloader.ScriptManager
 import ox.fzer0x.snakeloader.SettingsManager
 import ox.fzer0x.snakeloader.ZygiskManager
 import ox.fzer0x.snakeloader.UpdateManager
+import ox.fzer0x.snakeloader.data.NativeMemoryScanner
+import ox.fzer0x.snakeloader.data.PatchRepository
+import ox.fzer0x.snakeloader.data.PatchTransactionManager
 import ox.fzer0x.snakeloader.ui.screens.*
 import ox.fzer0x.snakeloader.ui.viewmodels.AppsViewModel
 import ox.fzer0x.snakeloader.ui.viewmodels.StatusViewModel
@@ -33,6 +37,7 @@ import ox.fzer0x.snakeloader.ui.viewmodels.AppDetailsViewModel
 import ox.fzer0x.snakeloader.ui.viewmodels.Il2CppViewModel
 import ox.fzer0x.snakeloader.ui.viewmodels.DexDecompilerViewModel
 import ox.fzer0x.snakeloader.ui.viewmodels.DeviceSpooferViewModel
+import ox.fzer0x.snakeloader.ui.viewmodels.FridaPatcherViewModel
 
 sealed class Screen(val route: String) {
     object Status : Screen("status")
@@ -50,6 +55,7 @@ sealed class Screen(val route: String) {
     object Il2CppInspector : Screen("il2cpp_inspector")
     object DexDecompiler : Screen("dex_decompiler")
     object DeviceSpoofer : Screen("device_spoofer")
+    object FridaPatcher : Screen("frida_patcher")
     object AdvancedFrida : Screen("advanced_frida/{packageName}") {
         fun createRoute(packageName: String) = "advanced_frida/${Uri.encode(packageName)}"
     }
@@ -113,11 +119,22 @@ fun ReShiftNavGraph(
 
     val shellViewModel: ShellViewModel = viewModel()
 
+    val rpcBridge: RpcBridge = koinInject()
+    val patchRepository: PatchRepository = koinInject()
+    val patchTransactionManager: PatchTransactionManager = koinInject()
+    val nativeMemoryScanner: NativeMemoryScanner = koinInject()
+
     val memoryInspectorViewModel: MemoryInspectorViewModel = viewModel(
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                val viewModel = MemoryInspectorViewModel(null, fridaManager)
+                val viewModel = MemoryInspectorViewModel(
+                    rpcBridge = rpcBridge,
+                    fridaManager = fridaManager,
+                    patchRepository = patchRepository,
+                    transactionManager = patchTransactionManager,
+                    nativeMemoryScanner = nativeMemoryScanner
+                )
                 fridaManager.getDetectedHooks().forEach { hookName ->
                     viewModel.addDetectedHook(hookName)
                 }
@@ -261,6 +278,9 @@ fun ReShiftNavGraph(
                 },
                 onNavigateToDeviceSpoofer = {
                     navController.navigate(Screen.DeviceSpoofer.route)
+                },
+                onNavigateToFridaPatcher = {
+                    navController.navigate(Screen.FridaPatcher.route)
                 }
             )
         }
@@ -356,6 +376,22 @@ fun ReShiftNavGraph(
             val spooferViewModel: DeviceSpooferViewModel = koinViewModel()
             DeviceSpooferScreen(
                 viewModel = spooferViewModel,
+                onBack = {
+                    navController.popBackStack()
+                }
+            )
+        }
+        composable(Screen.FridaPatcher.route) {
+            val patcherViewModel: FridaPatcherViewModel = viewModel(
+                factory = object : ViewModelProvider.Factory {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                        return FridaPatcherViewModel(scriptManager) as T
+                    }
+                }
+            )
+            FridaPatcherScreen(
+                viewModel = patcherViewModel,
                 onBack = {
                     navController.popBackStack()
                 }

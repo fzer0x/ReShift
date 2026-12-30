@@ -82,7 +82,10 @@ fun ReShiftTopAppBar(
                             }
                         },
                         style = MaterialTheme.typography.titleLarge,
-                        letterSpacing = 3.sp
+                        letterSpacing = 2.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             } else {

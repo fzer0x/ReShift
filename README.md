@@ -18,14 +18,7 @@ Deep reverse engineering and in-memory metadata dumping for Unity IL2CPP and Unr
 - **Native IL2CPP Metadata Extraction**: Direct extraction of metadata from `libil2cpp.so` and `global-metadata.dat`.
 - **SQLite Database Engine (`il2cpp_dumper.db`)**: Persistent local SQLite caching of all dumped metadata for instant offline reloads, high-speed search, and RPC batch streaming (`UE4_RPC_STREAM_BATCH`).
 - **Dashboard Overview Metrics Banner**: Real-time display of total parsed classes, active target application, and database engine status.
-- **Unified Control Center**: Target app selection, icon previews, engine selection chips with "NEW" badges, and configurable Frida injection delay slider (0 to 30 seconds).
-=======
-### IL2CPP Unity Inspector & Dumper
-Deep reverse engineering suite for Unity Android games utilizing the IL2CPP scripting backend:
-- **Native Metadata Extraction**: Direct extraction of metadata from `libil2cpp.so` and `global-metadata.dat`.
-- **SQLite Database Engine (`il2cpp_dumper.db`)**: Persistent local SQLite caching of all parsed C# metadata for instant offline reloads and rapid search.
-- **Dashboard Overview Metrics Banner**: Real-time display of total parsed C# classes, active target application, and database engine status.
-- **Unified Control Center**: Target app selection, icon previews, and a configurable Frida injection delay slider (0 to 30 seconds) with quick preset chips (`0s`, `3s`, `5s`, `7s`, `10s`, `15s`, `20s`).
+- **Unified Control Center**: Target app selection, icon previews, engine selection chips with "NEW" badges, and configurable Frida injection delay slider (0 to 30 seconds) with quick preset chips (`0s`, `3s`, `5s`, `7s`, `10s`, `15s`, `20s`).
 - **Search & Filtering Toolbar**: Real-time filtering across class names, namespaces, methods, fields, and RVA offsets.
   - Filter by type: `All`, `Classes`, `Structs`, `Interfaces`, `Enums`.
   - **Prune DB**: One-click database cleaning to strip compiler-generated internal noise and anonymized classes.
@@ -57,8 +50,6 @@ System-wide and per-application hardware identity mask engine utilizing Xposed/L
 ---
 
 ### 🤖 ReShift Autonomous AI Agent & LLM Router
-=======
-### ReShift Autonomous AI Agent & LLM Router
 Integrated artificial intelligence for Frida script generation, closed-loop auto-correction, and game modification:
 - **Multi-Provider LLM Router (`AdaptiveLlmRouter`)**:
   - **Gemini Cloud**: Integrates Google Gemini 3.6 Flash and 3.5 Flash Lite via `GeminiApiService`.
@@ -134,7 +125,6 @@ ReShift/
 
 ---
 
-<<<<<<< HEAD
 ## 📜 Changelog
 
 ### [1.2.0] - Universal UE4/UE5 Dumper, KernelSU Next & Performance Overhaul
@@ -177,9 +167,6 @@ ReShift/
 - **Enhanced GGUF Restoration Path Search**:
   - Upgraded `restoreGgufModelsFromDownloads` in `SettingsViewModel.kt` to dynamically resolve `/Download` and `/Downloads` directories using official `Environment` APIs.
   - Resolved Android Lint warning regarding hardcoded `/sdcard/` paths.
-=======
-## Changelog
->>>>>>> 54ed380d48805d46ef1601f694a2866aa4fd9089
 
 ---
 

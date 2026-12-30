@@ -1,5 +1,6 @@
 package ox.fzer0x.snakeloader.ui.screens
 
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -44,7 +45,10 @@ import ox.fzer0x.snakeloader.OverlayService
 import ox.fzer0x.snakeloader.SettingsManager
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.service.ModelDownloadService
+import ox.fzer0x.snakeloader.ui.components.HelpInfoButton
+import ox.fzer0x.snakeloader.ui.components.HelpTopic
 import ox.fzer0x.snakeloader.ui.components.ReShiftCard
+import ox.fzer0x.snakeloader.ui.components.ReShiftHelpTopics
 import ox.fzer0x.snakeloader.ui.components.ReShiftTopAppBar
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftChipShape
@@ -85,7 +89,10 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
     var isYamaSupported by remember { mutableStateOf(true) }
 
     var showStealthWarning by remember { mutableStateOf(false) }
+    var showHideIconWarning by remember { mutableStateOf(false) }
     var showInstallationDialog by remember { mutableStateOf(false) }
+    var selectedSettingsTab by remember { mutableIntStateOf(0) }
+    val isBeginnerMode by settingsManager.beginnerModeFlow.collectAsState()
 
     fun refreshSystemStatus() {
         scope.launch(Dispatchers.IO) {
@@ -137,15 +144,91 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
             )
         }
     ) { padding ->
-        LazyColumn(
+        LaunchedEffect(isBeginnerMode) {
+            if (isBeginnerMode && selectedSettingsTab > 1) {
+                selectedSettingsTab = 0
+            }
+        }
+
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(padding)
         ) {
-            item {
-                SectionHeader("UI & Experience")
+            if (isBeginnerMode) {
+                PrimaryTabRow(
+                    selectedTabIndex = selectedSettingsTab.coerceAtMost(1),
+                    divider = {}
+                ) {
+                    listOf("General", "AI Assistant").forEachIndexed { idx, label ->
+                        Tab(
+                            selected = selectedSettingsTab == idx,
+                            onClick = { selectedSettingsTab = idx },
+                            text = { Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        )
+                    }
+                }
+            } else {
+                PrimaryScrollableTabRow(
+                    selectedTabIndex = selectedSettingsTab,
+                    edgePadding = 12.dp,
+                    divider = {}
+                ) {
+                    listOf("General", "AI & Models", "Frida & System", "Overlay & Stealth").forEachIndexed { idx, label ->
+                        Tab(
+                            selected = selectedSettingsTab == idx,
+                            onClick = { selectedSettingsTab = idx },
+                            text = { Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        )
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                if (selectedSettingsTab == 0) {
+                    item {
+                        SectionHeader("Experience Mode")
+                        ReShiftCard {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SettingSwitchRow(
+                                    title = "Beginner Mode",
+                                    description = if (isBeginnerMode) {
+                                        "Guided workflows, task cards, quick search presets & helpful tips"
+                                    } else {
+                                        "Expert Mode active: compact power-user layout & direct controls"
+                                    },
+                                    checked = isBeginnerMode,
+                                    onCheckedChange = { settingsManager.isBeginnerMode = it }
+                                )
+
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)
+                                )
+
+                                OutlinedButton(
+                                    onClick = {
+                                        settingsManager.isOnboardingCompleted = false
+                                        onBack()
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = ReShiftButtonShape
+                                ) {
+                                    Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Re-open Guided Setup Assistant", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (selectedSettingsTab == 3) {
+                    item {
+                        SectionHeader("UI & Experience")
                 ReShiftCard {
                     Column(modifier = Modifier.padding(16.dp)) {
                         SettingSwitchRow(
@@ -265,7 +348,9 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+                }
 
+            if (selectedSettingsTab == 2) {
             item {
                 SectionHeader("System Tweaks")
                 ReShiftCard {
@@ -274,6 +359,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                             title = "SELinux Permissive",
                             description = "Bypass SELinux security policies",
                             checked = isSelinuxPermissive,
+                            helpTopic = ReShiftHelpTopics.SelinuxPermissive,
                             onCheckedChange = {
                                 fridaManager.setSelinuxPermissive(it)
                                 refreshSystemStatus()
@@ -284,6 +370,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                             description = "Allow inter-process debugging",
                             checked = isPtraceScopeDisabled,
                             enabled = isYamaSupported,
+                            helpTopic = ReShiftHelpTopics.PtraceScope,
                             onCheckedChange = {
                                 scope.launch {
                                     if (it) fridaManager.disablePtraceScope() else fridaManager.enablePtraceScope()
@@ -297,7 +384,9 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+            }
 
+            if (selectedSettingsTab == 3) {
             item {
                 SectionHeader("Anti-Detection")
                 ReShiftCard {
@@ -306,6 +395,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                             title = "Global Stealth Mode",
                             description = "Randomize Frida paths & ports",
                             checked = isStealthModeEnabled,
+                            helpTopic = ReShiftHelpTopics.StealthMode,
                             onCheckedChange = { if (it) showStealthWarning = true else {
                                 isStealthModeEnabled = false
                                 settingsManager.isStealthModeEnabled = false
@@ -325,7 +415,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                         Spacer(Modifier.height(12.dp))
 
                         Button(
-                            onClick = { StealthUtils.toggleAppIcon(context, true) },
+                            onClick = { showHideIconWarning = true },
                             modifier = Modifier.fillMaxWidth(),
                             shape = ReShiftButtonShape,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer)
@@ -337,8 +427,27 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+            }
 
+            if (selectedSettingsTab == 1) {
             item {
+                val totalRamGb = remember(context) {
+                    runCatching {
+                        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                        val mi = ActivityManager.MemoryInfo()
+                        am.getMemoryInfo(mi)
+                        (mi.totalMem / (1024.0 * 1024.0 * 1024.0))
+                    }.getOrDefault(0.0)
+                }
+                val ramRecommendation = remember(totalRamGb) {
+                    when {
+                        totalRamGb >= 10.5 -> "Your device has ~${"%.1f".format(totalRamGb)} GB RAM — 3B or 7B local models run well."
+                        totalRamGb >= 6.5 -> "Your device has ~${"%.1f".format(totalRamGb)} GB RAM — 1.5B or 3B local models are recommended."
+                        totalRamGb > 0.0 -> "Your device has ~${"%.1f".format(totalRamGb)} GB RAM — use 1.5B local model or Gemini Cloud."
+                        else -> "Gemini Cloud is fastest; On-Device 1.5B works offline on most phones."
+                    }
+                }
+
                 SectionHeader("AI Engine & LLM Configuration")
                 ReShiftCard {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -347,6 +456,26 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            color = SuccessGreen.copy(alpha = 0.12f),
+                            shape = ReShiftChipShape,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Memory, null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = ramRecommendation,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(12.dp))
 
                         FlowRow(
@@ -422,7 +551,11 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                 }
                             }
                         } else if (viewModel.aiProvider == "ON_DEVICE_GGUF") {
-                            val localGgufFiles = remember { viewModel.getDownloadedGgufModels(context) }
+                            val downloadState by ModelDownloadService.downloadState.collectAsState()
+                            var ggufRefreshTick by remember { mutableIntStateOf(0) }
+                            val localGgufFiles = remember(ggufRefreshTick, downloadState.lastCompletedFile, downloadState.isDownloading) {
+                                viewModel.getDownloadedGgufModels(context)
+                            }
 
                             Text(
                                 text = "On-Device GGUF LLM Models (Local Inference):",
@@ -437,6 +570,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                 val ramText: String,
                                 val url: String,
                                 val filename: String,
+                                val minValidBytes: Long,
                                 val isUncensored: Boolean = false
                             )
 
@@ -446,7 +580,17 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                     sizeText = "~1.1 GB",
                                     ramText = "RAM: 4-6 GB Phone (Min. 1.2 GB Free)",
                                     url = "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
-                                    filename = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
+                                    filename = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+                                    minValidBytes = 850L * 1024 * 1024
+                                ),
+                                PresetGgufModel(
+                                    name = "Qwen 2.5 Coder 1.5B Instruct (Abliterated)",
+                                    sizeText = "~1.1 GB",
+                                    ramText = "RAM: 4-6 GB Phone (Min. 1.2 GB Free)",
+                                    url = "https://huggingface.co/bartowski/Qwen2.5-Coder-1.5B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-abliterated-Q4_K_M.gguf",
+                                    filename = "qwen2.5-coder-1.5b-instruct-abliterated-q4_k_m.gguf",
+                                    minValidBytes = 900L * 1024 * 1024,
+                                    isUncensored = true
                                 ),
                                 PresetGgufModel(
                                     name = "Qwen 2.5 Coder 3B Instruct (Abliterated)",
@@ -454,6 +598,25 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                     ramText = "RAM: 8 GB Phone (Min. 2.5 GB Free)",
                                     url = "https://huggingface.co/bartowski/Qwen2.5-Coder-3B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-Coder-3B-Instruct-abliterated-Q4_K_M.gguf",
                                     filename = "qwen2.5-coder-3b-instruct-abliterated-q4_k_m.gguf",
+                                    minValidBytes = 1500L * 1024 * 1024,
+                                    isUncensored = true
+                                ),
+                                PresetGgufModel(
+                                    name = "Dolphin 3.0 Qwen 2.5 3B (Uncensored)",
+                                    sizeText = "~1.9 GB",
+                                    ramText = "RAM: 8 GB Phone (Min. 2.5 GB Free)",
+                                    url = "https://huggingface.co/bartowski/Dolphin3.0-Qwen2.5-3b-GGUF/resolve/main/Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf",
+                                    filename = "dolphin3.0-qwen2.5-3b-q4_k_m.gguf",
+                                    minValidBytes = 1500L * 1024 * 1024,
+                                    isUncensored = true
+                                ),
+                                PresetGgufModel(
+                                    name = "Qwen 3 4B (Abliterated)",
+                                    sizeText = "~2.5 GB",
+                                    ramText = "RAM: 8-12 GB Phone (Min. 3.2 GB Free)",
+                                    url = "https://huggingface.co/bartowski/mlabonne_Qwen3-4B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf",
+                                    filename = "qwen3-4b-abliterated-q4_k_m.gguf",
+                                    minValidBytes = 2000L * 1024 * 1024,
                                     isUncensored = true
                                 ),
                                 PresetGgufModel(
@@ -462,6 +625,16 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                     ramText = "RAM: 12-16 GB Flagship (Min. 5.5 GB Free)",
                                     url = "https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-abliterated-Q4_K_M.gguf",
                                     filename = "qwen2.5-coder-7b-instruct-abliterated-q4_k_m.gguf",
+                                    minValidBytes = 3800L * 1024 * 1024,
+                                    isUncensored = true
+                                ),
+                                PresetGgufModel(
+                                    name = "Dolphin 3.0 Llama 3.1 8B (Uncensored)",
+                                    sizeText = "~4.9 GB",
+                                    ramText = "RAM: 12-16 GB Flagship (Min. 6.0 GB Free)",
+                                    url = "https://huggingface.co/bartowski/Dolphin3.0-Llama3.1-8B-GGUF/resolve/main/Dolphin3.0-Llama3.1-8B-Q4_K_M.gguf",
+                                    filename = "dolphin3.0-llama3.1-8b-q4_k_m.gguf",
+                                    minValidBytes = 4000L * 1024 * 1024,
                                     isUncensored = true
                                 )
                             )
@@ -469,7 +642,15 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 availablePresets.forEach { preset ->
                                     val downloadedFile = localGgufFiles.find { it.name.equals(preset.filename, ignoreCase = true) }
-                                    val isDownloaded = downloadedFile != null && downloadedFile.length() > 1000
+                                    val partFile = java.io.File(java.io.File(context.filesDir, "models"), "${preset.filename}.part")
+                                    val isCurrentlyDownloading = downloadState.isDownloading &&
+                                        downloadState.activeFileName.equals(preset.filename, ignoreCase = true)
+                                    val isCompleteGguf = downloadedFile != null &&
+                                        downloadedFile.length() >= preset.minValidBytes &&
+                                        ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine.isValidGgufHeader(downloadedFile)
+                                    val isIncompleteFile = !isCurrentlyDownloading &&
+                                        ((downloadedFile != null && !isCompleteGguf) || (partFile.exists() && partFile.length() > 0L))
+                                    val isDownloaded = isCompleteGguf
                                     val isActive = isDownloaded && viewModel.onDeviceModelPath == downloadedFile?.absolutePath
 
                                     Surface(
@@ -543,7 +724,29 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
 
                                             Spacer(Modifier.height(8.dp))
 
-                                            if (isDownloaded) {
+                                            if (isCurrentlyDownloading) {
+                                                val dlMb = downloadState.downloadedBytes / (1024 * 1024)
+                                                val totMb = downloadState.totalBytes / (1024 * 1024)
+                                                val progress = if (downloadState.totalBytes > 0L) {
+                                                    (downloadState.downloadedBytes.toFloat() / downloadState.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                                } else null
+                                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    Text(
+                                                        text = if (totMb > 0L) "Downloading... $dlMb / $totMb MB" else "Downloading... $dlMb MB",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    if (progress != null) {
+                                                        LinearProgressIndicator(
+                                                            progress = { progress },
+                                                            modifier = Modifier.fillMaxWidth().height(5.dp)
+                                                        )
+                                                    } else {
+                                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp))
+                                                    }
+                                                }
+                                            } else if (isDownloaded) {
                                                 val sizeMb = (downloadedFile?.length() ?: 0L) / (1024 * 1024)
                                                 Row(
                                                     modifier = Modifier.fillMaxWidth(),
@@ -553,42 +756,100 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                                     Text(
                                                         text = "On Device: $sizeMb MB (${downloadedFile?.name})",
                                                         fontSize = 9.sp,
-                                                        color = MaterialTheme.colorScheme.secondary
+                                                        color = MaterialTheme.colorScheme.secondary,
+                                                        modifier = Modifier.weight(1f)
                                                     )
 
-                                                    Button(
-                                                        onClick = {
-                                                            downloadedFile?.absolutePath?.let { viewModel.updateOnDeviceModelPath(it) }
-                                                        },
-                                                        enabled = !isActive,
-                                                        shape = ReShiftChipShape,
-                                                        modifier = Modifier.height(32.dp)
-                                                    ) {
-                                                        Icon(if (isActive) Icons.Default.Check else Icons.Default.PlayArrow, null, modifier = Modifier.size(12.dp))
-                                                        Spacer(Modifier.width(4.dp))
-                                                        Text(if (isActive) "Active" else "Set Active", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                downloadedFile?.delete()
+                                                                if (isActive) viewModel.updateOnDeviceModelPath("")
+                                                                ggufRefreshTick++
+                                                            },
+                                                            modifier = Modifier.size(32.dp)
+                                                        ) {
+                                                            Icon(Icons.Default.Delete, contentDescription = "Delete Model", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                                                        }
+                                                        Button(
+                                                            onClick = {
+                                                                downloadedFile?.absolutePath?.let { viewModel.updateOnDeviceModelPath(it) }
+                                                            },
+                                                            enabled = !isActive,
+                                                            shape = ReShiftChipShape,
+                                                            modifier = Modifier.height(32.dp)
+                                                        ) {
+                                                            Icon(if (isActive) Icons.Default.Check else Icons.Default.PlayArrow, null, modifier = Modifier.size(12.dp))
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Text(if (isActive) "Active" else "Set Active", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                        }
                                                     }
                                                 }
                                             } else {
-                                                Button(
-                                                    onClick = {
-                                                        val intent = Intent(context, ModelDownloadService::class.java).apply {
-                                                            action = ModelDownloadService.ACTION_DOWNLOAD_GGUF
-                                                            putExtra(ModelDownloadService.EXTRA_DOWNLOAD_URL, preset.url)
-                                                            putExtra(ModelDownloadService.EXTRA_FILENAME, preset.filename)
-                                                        }
-                                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                                            context.startForegroundService(intent)
-                                                        } else {
-                                                            context.startService(intent)
-                                                        }
-                                                    },
-                                                    modifier = Modifier.fillMaxWidth().height(34.dp),
-                                                    shape = ReShiftChipShape
+                                                if (isIncompleteFile) {
+                                                    val partialMb = ((if (partFile.exists()) partFile.length() else downloadedFile?.length() ?: 0L)) / (1024 * 1024)
+                                                    Text(
+                                                        text = "Unvollständiger Download erkannt ($partialMb MB) — nicht installiert.",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                    Spacer(Modifier.height(4.dp))
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
-                                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text("Download (${preset.sizeText})", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                    if (isIncompleteFile) {
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                downloadedFile?.delete()
+                                                                if (partFile.exists()) partFile.delete()
+                                                                if (viewModel.onDeviceModelPath == downloadedFile?.absolutePath) {
+                                                                    viewModel.updateOnDeviceModelPath("")
+                                                                }
+                                                                ggufRefreshTick++
+                                                            },
+                                                            shape = ReShiftChipShape,
+                                                            modifier = Modifier.height(34.dp)
+                                                        ) {
+                                                            Icon(Icons.Default.Delete, null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.error)
+                                                        }
+                                                    }
+                                                    Button(
+                                                        onClick = {
+                                                            if (downloadedFile != null && !isCompleteGguf) {
+                                                                downloadedFile.delete()
+                                                                ggufRefreshTick++
+                                                            }
+                                                            val intent = Intent(context, ModelDownloadService::class.java).apply {
+                                                                action = ModelDownloadService.ACTION_DOWNLOAD_GGUF
+                                                                putExtra(ModelDownloadService.EXTRA_DOWNLOAD_URL, preset.url)
+                                                                putExtra(ModelDownloadService.EXTRA_FILENAME, preset.filename)
+                                                            }
+                                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                                                context.startForegroundService(intent)
+                                                            } else {
+                                                                context.startService(intent)
+                                                            }
+                                                        },
+                                                        modifier = Modifier.weight(1f).height(34.dp),
+                                                        shape = ReShiftChipShape
+                                                    ) {
+                                                        Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text(
+                                                            text = if (partFile.exists() && partFile.length() > 0L) {
+                                                                "Fortsetzen (${preset.sizeText})"
+                                                            } else if (isIncompleteFile) {
+                                                                "Neu laden (${preset.sizeText})"
+                                                            } else {
+                                                                "Download (${preset.sizeText})"
+                                                            },
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -754,12 +1015,16 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+            }
 
+            if (selectedSettingsTab == 2) {
             item {
                 SectionHeader("Frida Binary Engine & Downloader")
                 FridaBinaryManagerCard(fridaManager = fridaManager)
             }
+            }
 
+            if (selectedSettingsTab == 0) {
             item {
                 SectionHeader("Core Module")
                 ReShiftCard {
@@ -828,6 +1093,34 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+
+            if (isBeginnerMode) {
+                item {
+                    ReShiftCard {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "Need SELinux, Ptrace, Overlays, Icon Masking, or Frida Binaries?",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { settingsManager.isBeginnerMode = false },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = ReShiftButtonShape
+                            ) {
+                                Icon(Icons.Default.Tune, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Switch to Expert Mode", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
         }
     }
 
@@ -945,6 +1238,40 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
             shape = ReShiftDialogShape
         )
     }
+
+    if (showHideIconWarning) {
+        AlertDialog(
+            onDismissRequest = { showHideIconWarning = false },
+            icon = { Icon(Icons.Default.VisibilityOff, null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Hide ReShift from Launcher?") },
+            text = {
+                Text(
+                    "This removes the ReShift icon from your home screen and app drawer.\n\n" +
+                    "How to open ReShift again later:\n" +
+                    "• Android Settings → Apps → ReShift → Open\n" +
+                    "• Or via ADB / Root Shell:\n" +
+                    "  am start -n ox.fzer0x.snakeloader/.MainActivity"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showHideIconWarning = false
+                        StealthUtils.toggleAppIcon(context, true)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shape = ReShiftButtonShape
+                ) { Text("Hide Icon", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showHideIconWarning = false },
+                    shape = ReShiftButtonShape
+                ) { Text("Cancel") }
+            },
+            shape = ReShiftDialogShape
+        )
+    }
 }
 
 @Composable
@@ -953,6 +1280,7 @@ fun SettingSwitchRow(
     description: String? = null,
     checked: Boolean,
     enabled: Boolean = true,
+    helpTopic: HelpTopic? = null,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -962,7 +1290,13 @@ fun SettingSwitchRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                if (helpTopic != null) {
+                    Spacer(Modifier.width(4.dp))
+                    HelpInfoButton(topic = helpTopic)
+                }
+            }
             if (description != null) {
                 Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

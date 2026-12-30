@@ -30,10 +30,27 @@ import ox.fzer0x.snakeloader.spoofer.DeviceSpooferManager
 import ox.fzer0x.snakeloader.ai.AiGoalPreset
 import ox.fzer0x.snakeloader.ai.AdaptiveLlmRouter
 import ox.fzer0x.snakeloader.ai.AgentExecutionMode
+import ox.fzer0x.snakeloader.ai.AgentTool
+import ox.fzer0x.snakeloader.ai.AgentToolExecution
 import ox.fzer0x.snakeloader.ai.AutonomousAgentEngine
+import ox.fzer0x.snakeloader.ai.ReShiftRecipe
+import ox.fzer0x.snakeloader.ai.ReShiftRecipeManager
+import ox.fzer0x.snakeloader.ai.RecipeAgentMetadata
+import ox.fzer0x.snakeloader.ai.RecipeRebaseReport
+import ox.fzer0x.snakeloader.ai.RecipeReplayReport
+import ox.fzer0x.snakeloader.ai.AutoConfigRecommendation
+import ox.fzer0x.snakeloader.ai.DeviceHardwareProfile
+import ox.fzer0x.snakeloader.ai.DeviceHardwareProfiler
 import ox.fzer0x.snakeloader.ai.Il2CppAiAssistant
+import ox.fzer0x.snakeloader.ai.LlmPowerConfig
+import ox.fzer0x.snakeloader.ai.LlmPowerProfile
 import ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine
+import ox.fzer0x.snakeloader.data.DiffEntryFilter
+import ox.fzer0x.snakeloader.data.Il2CppDiffReport
 import ox.fzer0x.snakeloader.data.Il2CppRepository
+import ox.fzer0x.snakeloader.data.Il2CppSnapshotDiffEngine
+import ox.fzer0x.snakeloader.data.Il2CppSnapshotMeta
+import ox.fzer0x.snakeloader.data.ScriptAuditReport
 import ox.fzer0x.snakeloader.db.Il2CppDatabaseHelper
 import ox.fzer0x.snakeloader.network.GeminiApiService
 import ox.fzer0x.snakeloader.network.OllamaApiService
@@ -85,13 +102,26 @@ data class AiTelemetryInfo(
     val freeRamMb: Long = 0L,
     val totalRamMb: Long = 0L,
     val cpuThreads: Int = 1,
+    val decodeThreads: Int = 4,
+    val prefillThreads: Int = 6,
     val modelSizeMb: Long = 0L,
     val contextWindowTokens: Int = 4096,
+    val kvCacheLabel: String = "Q8_0",
+    val powerProfileLabel: String = "Auto",
     val lastInferenceTimeMs: Long = 0L,
     val useVulkanGpu: Boolean = false,
-    val activeBackend: String = "CPU (NEON)",
+    val nativeGpuSupported: Boolean = false,
+    val activeBackend: String = "CPU (ARM NEON)",
     val estimatedPowerWatts: Double = 0.8,
-    val estimatedThermalImpact: String = "Cool (Idle)"
+    val estimatedThermalImpact: String = "Cool (Nominal)",
+    val batteryLevelPct: Int = 100,
+    val batteryTempCelsius: Float = 30.0f,
+    val isCharging: Boolean = false,
+    val socName: String = "",
+    val cpuTopology: String = "",
+    val isModelLoadedInRam: Boolean = false,
+    val useGbnfGrammar: Boolean = true,
+    val engineInfo: String = "llama.cpp b13799 (GBNF)"
 )
 
 enum class DumperEngine(
@@ -116,6 +146,7 @@ enum class Il2CppFilter(val displayName: String) {
 
 enum class AutonomousAgentState(val label: String) {
     IDLE("Idle"),
+    EXECUTING_TOOLS("Executing RE Tools (Disasm / XREFs / AOB / Patch)"),
     GENERATING_INITIAL("Generating Candidate Script"),
     PRE_VALIDATING("Gemini Cloud Static Audit"),
     INJECTING("Injecting into Process Memory"),
@@ -233,6 +264,11 @@ class Il2CppViewModel(
     private val _dumperEngine = mutableStateOf(DumperEngine.IL2CPP)
     val dumperEngine: State<DumperEngine> get() = _dumperEngine
 
+    private val _detectedEngineHint = mutableStateOf<String?>(null)
+    val detectedEngineHint: State<String?> get() = _detectedEngineHint
+
+    val beginnerModeFlow get() = fridaManager.settings.beginnerModeFlow
+
     fun setDumperEngine(engine: DumperEngine) {
         _dumperEngine.value = engine
         _statusText.value = "Selected ${engine.displayName} dumper engine"
@@ -268,7 +304,9 @@ class Il2CppViewModel(
     // AI Agent State
     private val geminiApiService = GeminiApiService()
     private val ollamaApiService = OllamaApiService()
-    private val onDeviceLlmEngine = OnDeviceLlmEngine()
+    private val onDeviceLlmEngine: OnDeviceLlmEngine = runCatching {
+        org.koin.java.KoinJavaComponent.getKoin().get<OnDeviceLlmEngine>()
+    }.getOrElse { OnDeviceLlmEngine() }
     private val aiAssistant = Il2CppAiAssistant()
     private val adaptiveLlmRouter = AdaptiveLlmRouter(fridaManager, onDeviceLlmEngine, ollamaApiService, geminiApiService)
     val autonomousAgentEngine = AutonomousAgentEngine(fridaManager, adaptiveLlmRouter, aiAssistant)
@@ -347,6 +385,48 @@ class Il2CppViewModel(
     private val _agentValidatedScript = mutableStateOf<String?>(null)
     val agentValidatedScript: State<String?> get() = _agentValidatedScript
 
+    private val _agentToolExecutions = mutableStateOf<List<AgentToolExecution>>(emptyList())
+    val agentToolExecutions: State<List<AgentToolExecution>> get() = _agentToolExecutions
+
+    private val _lastGeneratedRecipe = mutableStateOf<ReShiftRecipe?>(null)
+    val lastGeneratedRecipe: State<ReShiftRecipe?> get() = _lastGeneratedRecipe
+
+    private val _lastAuditResolution = mutableStateOf<ox.fzer0x.snakeloader.ai.AuditResolutionResult?>(null)
+    val lastAuditResolution: State<ox.fzer0x.snakeloader.ai.AuditResolutionResult?> get() = _lastAuditResolution
+
+    private val _savedRecipes = mutableStateOf<List<ReShiftRecipe>>(emptyList())
+    val savedRecipes: State<List<ReShiftRecipe>> get() = _savedRecipes
+
+    private val _lastReplayReport = mutableStateOf<RecipeReplayReport?>(null)
+    val lastReplayReport: State<RecipeReplayReport?> get() = _lastReplayReport
+
+    private val _lastRebaseReport = mutableStateOf<RecipeRebaseReport?>(null)
+    val lastRebaseReport: State<RecipeRebaseReport?> get() = _lastRebaseReport
+
+    private val _snapshots = mutableStateOf<List<Il2CppSnapshotMeta>>(emptyList())
+    val snapshots: State<List<Il2CppSnapshotMeta>> get() = _snapshots
+
+    private val _diffReport = mutableStateOf<Il2CppDiffReport?>(null)
+    val diffReport: State<Il2CppDiffReport?> get() = _diffReport
+
+    private val _isDiffing = mutableStateOf(false)
+    val isDiffing: State<Boolean> get() = _isDiffing
+
+    private val _diffKindFilter = mutableStateOf(DiffEntryFilter.ALL)
+    val diffKindFilter: State<DiffEntryFilter> get() = _diffKindFilter
+
+    private val _availableModules = mutableStateOf<List<DownloadedScript>>(emptyList())
+    val availableModules: State<List<DownloadedScript>> get() = _availableModules
+
+    private val _selectedAuditScript = mutableStateOf<DownloadedScript?>(null)
+    val selectedAuditScript: State<DownloadedScript?> get() = _selectedAuditScript
+
+    private val _scriptAuditReport = mutableStateOf<ScriptAuditReport?>(null)
+    val scriptAuditReport: State<ScriptAuditReport?> get() = _scriptAuditReport
+
+    private val _isAuditingScript = mutableStateOf(false)
+    val isAuditingScript: State<Boolean> get() = _isAuditingScript
+
     private var pollJob: Job? = null
 
     init {
@@ -405,6 +485,21 @@ class Il2CppViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            autonomousAgentEngine.toolExecutions.collect { executions ->
+                _agentToolExecutions.value = executions
+            }
+        }
+        viewModelScope.launch {
+            autonomousAgentEngine.lastGeneratedRecipe.collect { recipe ->
+                _lastGeneratedRecipe.value = recipe
+            }
+        }
+        viewModelScope.launch {
+            autonomousAgentEngine.lastAuditResolution.collect { resolution ->
+                _lastAuditResolution.value = resolution
+            }
+        }
     }
 
     fun setAiProvider(provider: String) {
@@ -426,37 +521,92 @@ class Il2CppViewModel(
         return modelsDir.listFiles { _, name -> name.endsWith(".gguf", ignoreCase = true) }?.toList() ?: emptyList()
     }
 
+    val llmPowerConfigFlow: kotlinx.coroutines.flow.StateFlow<LlmPowerConfig>
+        get() = fridaManager.settings.llmPowerConfigFlow
+
     fun getTelemetryInfo(context: Context): AiTelemetryInfo {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val memoryInfo = ActivityManager.MemoryInfo()
-        activityManager?.getMemoryInfo(memoryInfo)
-        val freeRam = (memoryInfo?.availMem ?: 0L) / (1024 * 1024)
-        val totalRam = (memoryInfo?.totalMem ?: 0L) / (1024 * 1024)
-        val threads = Runtime.getRuntime().availableProcessors()
+        val nativeGpuSupported = adaptiveLlmRouter.supportsNativeGpuOffload()
+        val hw = DeviceHardwareProfiler.probe(context, nativeGpuSupported)
+        val cfg = fridaManager.settings.llmPowerConfig
         val ggufModel = getDownloadedGgufModels(context).firstOrNull()
         val modelSize = if (ggufModel != null) ggufModel.length() / (1024 * 1024) else 0L
 
-        val isGpu = fridaManager.settings.useVulkanGpu
-        val activeBackend = if (isGpu) "Vulkan GPU (Adreno/Mali)" else "CPU (ARM NEON)"
-        val estimatedPower = if (_isGeneratingAiScript.value) (if (isGpu) 4.5 else 3.8) else 0.8
-        val thermalImpact = if (_isGeneratingAiScript.value) (if (isGpu) "Moderate High" else "Warm") else "Cool (Idle)"
+        val isGpuEffective = cfg.useGpuOffload && nativeGpuSupported
+        val activeBackend = if (isGpuEffective) {
+            "GPU Offload (${cfg.gpuLayers}L)"
+        } else {
+            "CPU (${hw.simdSummary})"
+        }
+        val estimatedPower = if (_isGeneratingAiScript.value || _isAutonomousRunning.value) {
+            if (isGpuEffective) 4.8 else (2.0 + cfg.decodeThreads * 0.45)
+        } else {
+            0.8
+        }
 
         return AiTelemetryInfo(
-            freeRamMb = freeRam,
-            totalRamMb = totalRam,
-            cpuThreads = threads,
+            freeRamMb = hw.availableRamMb,
+            totalRamMb = hw.totalRamMb,
+            cpuThreads = hw.totalCores,
+            decodeThreads = cfg.decodeThreads,
+            prefillThreads = cfg.prefillThreads,
             modelSizeMb = modelSize,
-            contextWindowTokens = 4096,
+            contextWindowTokens = cfg.contextSize,
+            kvCacheLabel = cfg.kvCacheType.label,
+            powerProfileLabel = cfg.profile.shortLabel,
             lastInferenceTimeMs = _lastInferenceTimeMs.value,
-            useVulkanGpu = isGpu,
+            useVulkanGpu = isGpuEffective,
+            nativeGpuSupported = nativeGpuSupported,
             activeBackend = activeBackend,
             estimatedPowerWatts = estimatedPower,
-            estimatedThermalImpact = thermalImpact
+            estimatedThermalImpact = hw.thermalStatusLabel,
+            batteryLevelPct = hw.batteryLevelPct,
+            batteryTempCelsius = hw.batteryTempCelsius,
+            isCharging = hw.isCharging,
+            socName = hw.socName,
+            cpuTopology = hw.topologySummary,
+            isModelLoadedInRam = adaptiveLlmRouter.isOnDeviceModelLoadedInRam(),
+            useGbnfGrammar = fridaManager.settings.useGbnfGrammarConstrainedTooling,
+            engineInfo = adaptiveLlmRouter.getOnDeviceEngineInfo()
         )
+    }
+
+    fun probeDeviceHardware(context: Context): DeviceHardwareProfile {
+        return DeviceHardwareProfiler.probe(context, adaptiveLlmRouter.supportsNativeGpuOffload())
+    }
+
+    fun getAutoConfigRecommendation(
+        context: Context,
+        targetProfile: LlmPowerProfile = LlmPowerProfile.AUTO_RECOMMENDED
+    ): AutoConfigRecommendation {
+        return DeviceHardwareProfiler.buildRecommendedConfig(
+            context = context,
+            nativeGpuOffloadSupported = adaptiveLlmRouter.supportsNativeGpuOffload(),
+            targetProfile = targetProfile
+        )
+    }
+
+    fun updateLlmPowerConfig(config: LlmPowerConfig) {
+        val nativeGpuSupported = adaptiveLlmRouter.supportsNativeGpuOffload()
+        val maxCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        fridaManager.settings.llmPowerConfig = config.sanitized(maxCores, nativeGpuSupported)
+    }
+
+    fun applyPowerProfile(context: Context, profile: LlmPowerProfile): AutoConfigRecommendation {
+        val rec = getAutoConfigRecommendation(context, profile)
+        fridaManager.settings.llmPowerConfig = rec.config
+        return rec
+    }
+
+    fun unloadOnDeviceModel(): Boolean {
+        return adaptiveLlmRouter.unloadOnDeviceModel("manual_power_menu")
     }
 
     fun setUseVulkanGpu(enabled: Boolean) {
         fridaManager.settings.useVulkanGpu = enabled
+    }
+
+    fun setUseGbnfGrammar(enabled: Boolean) {
+        fridaManager.settings.useGbnfGrammarConstrainedTooling = enabled
     }
 
     fun resetAiScript() {
@@ -470,11 +620,24 @@ class Il2CppViewModel(
         prompt: String,
         onProgress: ((Int, String) -> Unit)? = null
     ): Result<String> {
+        val isOnDevice = _selectedAiProvider.value == "ON_DEVICE_GGUF"
+        val gbnfGrammar = if (isOnDevice) {
+            ox.fzer0x.snakeloader.ai.AgentGbnfGrammars.FRIDA_SCRIPT_ONLY_GRAMMAR
+        } else {
+            null
+        }
+        val sysInstruction = if (isOnDevice) {
+            Il2CppAiAssistant.COMPACT_ON_DEVICE_SYSTEM_INSTRUCTION
+        } else {
+            Il2CppAiAssistant.SYSTEM_INSTRUCTION
+        }
         return adaptiveLlmRouter.routeAndExecute(
             context = context,
             prompt = prompt,
-            systemInstruction = Il2CppAiAssistant.SYSTEM_INSTRUCTION,
+            systemInstruction = sysInstruction,
             selectedProviderSetting = _selectedAiProvider.value,
+            gbnfGrammar = gbnfGrammar,
+            clearCache = true,
             onProgress = onProgress
         )
     }
@@ -500,12 +663,91 @@ class Il2CppViewModel(
         _showAppPicker.value = false
     }
 
-    fun selectApp(app: AppInfo) {
+    fun selectApp(app: AppInfo, context: Context? = null) {
         _selectedApp.value = app
         _showAppPicker.value = false
         _statusText.value = "Selected: ${app.label} (${app.packageName})"
         _errorMessage.value = null
+        _detectedEngineHint.value = null
         spooferManager?.onTargetAppSelected(app.packageName, app.label)
+
+        if (context != null) {
+            detectGameEngine(context.applicationContext, app.packageName)
+        }
+    }
+
+    private fun detectGameEngine(context: Context, packageName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val detected = runCatching {
+                val appInfo = context.packageManager.getApplicationInfo(packageName, 0)
+                var hasIl2Cpp = false
+                var hasUnreal = false
+
+                // 1. Check extracted nativeLibraryDir
+                appInfo.nativeLibraryDir?.let { libDir ->
+                    val dir = java.io.File(libDir)
+                    dir.listFiles()?.forEach { f ->
+                        val name = f.name.lowercase()
+                        if (name == "libil2cpp.so" || name == "libunity.so") hasIl2Cpp = true
+                        if (name == "libue4.so" || name == "libunreal.so") hasUnreal = true
+                    }
+                }
+
+                // 2. Check base APK and split APKs if not yet found
+                if (!hasIl2Cpp && !hasUnreal) {
+                    val apkPaths = buildList {
+                        appInfo.sourceDir?.let { add(it) }
+                        appInfo.splitSourceDirs?.forEach { add(it) }
+                    }
+                    for (apkPath in apkPaths) {
+                        runCatching {
+                            java.util.zip.ZipFile(apkPath).use { zip ->
+                                val entries = zip.entries()
+                                while (entries.hasMoreElements()) {
+                                    val entryName = entries.nextElement().name.lowercase()
+                                    if (entryName.endsWith("/libil2cpp.so") || entryName.endsWith("/libunity.so")) {
+                                        hasIl2Cpp = true
+                                        break
+                                    }
+                                    if (entryName.endsWith("/libue4.so") || entryName.endsWith("/libunreal.so")) {
+                                        hasUnreal = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if (hasIl2Cpp || hasUnreal) break
+                    }
+                }
+
+                when {
+                    hasUnreal -> DumperEngine.UE4
+                    hasIl2Cpp -> DumperEngine.IL2CPP
+                    else -> null
+                }
+            }.getOrNull()
+
+            withContext(Dispatchers.Main) {
+                if (_selectedApp.value?.packageName != packageName) return@withContext
+                when (detected) {
+                    DumperEngine.IL2CPP -> {
+                        _dumperEngine.value = DumperEngine.IL2CPP
+                        if (_injectionDelaySeconds.intValue == 0) _injectionDelaySeconds.intValue = 5
+                        _detectedEngineHint.value = "Auto-detected: Unity (IL2CPP)"
+                        _statusText.value = "Auto-detected Unity IL2CPP engine for ${_selectedApp.value?.label}"
+                    }
+                    DumperEngine.UE4 -> {
+                        _dumperEngine.value = DumperEngine.UE4
+                        if (_injectionDelaySeconds.intValue < 7) _injectionDelaySeconds.intValue = 8
+                        _detectedEngineHint.value = "Auto-detected: Unreal Engine 4/5"
+                        _statusText.value = "Auto-detected Unreal Engine 4/5 for ${_selectedApp.value?.label}"
+                    }
+                    null -> {
+                        _detectedEngineHint.value = "No Unity/Unreal native engine detected"
+                    }
+                }
+            }
+        }
     }
 
     fun setSearchText(query: String) {
@@ -776,14 +1018,19 @@ class Il2CppViewModel(
 
     fun clearAgentLogs() {
         autonomousAgentEngine.reset()
+        _aiGeneratedScript.value = null
+        _aiAgentStatus.value = ""
     }
 
     fun resetAutonomousAgent() {
         autonomousAgentEngine.reset()
+        _aiGeneratedScript.value = null
+        _aiAgentStatus.value = ""
     }
 
     fun abortAutonomousAgent() {
         autonomousAgentEngine.abort()
+        _aiAgentStatus.value = "Agent aborted by user."
     }
 
     fun pruneDatabaseNoise(
@@ -820,6 +1067,565 @@ class Il2CppViewModel(
 
     fun submitAgentUserEvaluation(goalAchieved: Boolean, refinedPrompt: String? = null) {
         autonomousAgentEngine.submitUserEvaluation(goalAchieved, refinedPrompt)
+    }
+
+    fun loadSavedRecipes(context: Context, filterBySelectedApp: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val manager = ReShiftRecipeManager(context.applicationContext)
+            val pkgFilter = if (filterBySelectedApp) _selectedApp.value?.packageName else null
+            val list = manager.listRecipes(pkgFilter)
+            withContext(Dispatchers.Main) {
+                _savedRecipes.value = list
+            }
+        }
+    }
+
+    fun saveCurrentAsRecipe(
+        context: Context,
+        customName: String? = null,
+        goalDescription: String = "",
+        onComplete: ((ReShiftRecipe?) -> Unit)? = null
+    ) {
+        val pkg = _selectedApp.value?.packageName ?: run {
+            onComplete?.invoke(null)
+            return
+        }
+        val script = _agentValidatedScript.value ?: _aiGeneratedScript.value ?: ""
+        if (script.isBlank() && _agentToolExecutions.value.none { it.appliedPatch != null }) {
+            onComplete?.invoke(null)
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val manager = ReShiftRecipeManager(context.applicationContext)
+            val existing = _lastGeneratedRecipe.value
+            val recipe = if (existing != null && existing.fridaScript == script) {
+                existing.copy(
+                    name = customName?.takeIf { it.isNotBlank() } ?: existing.name,
+                    updatedAt = System.currentTimeMillis()
+                ).withComputedChecksum()
+            } else {
+                val targetMeta = manager.buildTargetMetadata(packageName = pkg)
+                val aobs = _agentToolExecutions.value.mapNotNull { it.discoveredAob }
+                val patches = _agentToolExecutions.value.mapNotNull { it.appliedPatch }
+                ReShiftRecipe(
+                    name = customName?.takeIf { it.isNotBlank() } ?: "${pkg.substringAfterLast('.')}_Recipe",
+                    description = goalDescription.ifBlank { "Saved from ReShift Autonomous Agent" },
+                    tags = listOf("manual-save", "il2cpp"),
+                    target = targetMeta,
+                    aobSignatures = aobs,
+                    patches = patches,
+                    fridaScript = script,
+                    toolAuditTrail = _agentToolExecutions.value.map { it.toAuditRecord() },
+                    agentMetadata = RecipeAgentMetadata(
+                        goal = goalDescription,
+                        provider = _selectedAiProvider.value,
+                        iterationsUsed = _agentCurrentIteration.intValue.coerceAtLeast(1),
+                        executionMode = _agentExecutionMode.value.name,
+                        injectionDelaySeconds = _agentInjectionDelaySeconds.intValue,
+                        validatedByUser = _autonomousState.value == AutonomousAgentState.SUCCESS_VALIDATED
+                    )
+                ).withComputedChecksum()
+            }
+
+            manager.saveRecipe(recipe)
+            manager.exportRecipeToDownloads(recipe)
+            val updatedList = manager.listRecipes()
+            withContext(Dispatchers.Main) {
+                _lastGeneratedRecipe.value = recipe
+                _savedRecipes.value = updatedList
+                onComplete?.invoke(recipe)
+            }
+        }
+    }
+
+    fun shareRecipe(context: Context, recipe: ReShiftRecipe): Boolean {
+        return ReShiftRecipeManager(context.applicationContext).shareRecipe(recipe)
+    }
+
+    fun importRecipeFromJson(context: Context, rawJson: String, onResult: (Result<ReShiftRecipe>) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val manager = ReShiftRecipeManager(context.applicationContext)
+            val result = manager.importRecipeJson(rawJson)
+            val updatedList = manager.listRecipes()
+            withContext(Dispatchers.Main) {
+                _savedRecipes.value = updatedList
+                onResult(result)
+            }
+        }
+    }
+
+    fun deleteRecipe(context: Context, recipeId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val manager = ReShiftRecipeManager(context.applicationContext)
+            manager.deleteRecipe(recipeId)
+            val updatedList = manager.listRecipes()
+            withContext(Dispatchers.Main) {
+                _savedRecipes.value = updatedList
+            }
+        }
+    }
+
+    fun replayRecipe(context: Context, recipe: ReShiftRecipe, onComplete: ((RecipeReplayReport) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val manager = ReShiftRecipeManager(context.applicationContext)
+            val report = manager.replayRecipe(recipe, fridaManager)
+            withContext(Dispatchers.Main) {
+                _lastReplayReport.value = report
+                _aiGeneratedScript.value = recipe.fridaScript
+                onComplete?.invoke(report)
+            }
+        }
+    }
+
+    fun rebaseRecipe(context: Context, recipe: ReShiftRecipe, onComplete: ((RecipeRebaseReport) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val manager = ReShiftRecipeManager(context.applicationContext)
+            val report = manager.rebaseRecipe(
+                recipe = recipe,
+                fridaManager = fridaManager,
+                dbHelper = getDbHelper(context),
+                persist = true
+            )
+            val updatedList = manager.listRecipes()
+            withContext(Dispatchers.Main) {
+                _lastRebaseReport.value = report
+                _savedRecipes.value = updatedList
+                _aiGeneratedScript.value = report.rebasedRecipe.fridaScript
+                onComplete?.invoke(report)
+            }
+        }
+    }
+
+    fun loadSnapshots(context: Context) {
+        val pkg = _selectedApp.value?.packageName ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = getDbHelper(context).listSnapshots(pkg)
+            withContext(Dispatchers.Main) {
+                _snapshots.value = list
+            }
+        }
+    }
+
+    fun saveCurrentSnapshot(context: Context, customLabel: String = "", onResult: ((Long) -> Unit)? = null) {
+        val app = _selectedApp.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val db = getDbHelper(context)
+            val meta = ReShiftRecipeManager(context.applicationContext).buildTargetMetadata(app.packageName)
+            val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+            val versionTag = meta.appVersionName.takeIf { it.isNotBlank() }?.let { "v$it" } ?: "dump"
+            val finalLabel = customLabel.trim().ifBlank { "$versionTag ($timestamp)" }
+            val snapId = db.saveSnapshot(
+                packageName = app.packageName,
+                label = finalLabel,
+                appVersion = meta.appVersionName,
+                engineType = _dumperEngine.value.name
+            )
+            val updated = db.listSnapshots(app.packageName)
+            withContext(Dispatchers.Main) {
+                _snapshots.value = updated
+                onResult?.invoke(snapId)
+            }
+        }
+    }
+
+    fun deleteSnapshot(context: Context, snapshotId: Long) {
+        val pkg = _selectedApp.value?.packageName ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val db = getDbHelper(context)
+            db.deleteSnapshot(snapshotId)
+            val updated = db.listSnapshots(pkg)
+            withContext(Dispatchers.Main) {
+                _snapshots.value = updated
+            }
+        }
+    }
+
+    fun loadAvailableModules() {
+        val list = scriptManager.getScripts().sortedByDescending { it.downloadedAt }
+        _availableModules.value = list
+        val current = _selectedAuditScript.value
+        if (current != null) {
+            _selectedAuditScript.value = list.firstOrNull { it.id == current.id }
+        }
+    }
+
+    fun selectAuditScript(script: DownloadedScript?) {
+        _selectedAuditScript.value = script
+        _scriptAuditReport.value = null
+    }
+
+    fun setDiffKindFilter(filter: DiffEntryFilter) {
+        _diffKindFilter.value = filter
+    }
+
+    fun compareSnapshotWithCurrent(
+        context: Context,
+        baselineSnapshot: Il2CppSnapshotMeta,
+        searchFilter: String = "",
+        kindFilter: DiffEntryFilter = _diffKindFilter.value
+    ) {
+        val pkg = _selectedApp.value?.packageName ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) { _isDiffing.value = true }
+            val db = getDbHelper(context)
+            val baseClasses = db.loadSnapshotClasses(baselineSnapshot.id)
+            val currentClasses = db.loadAllClassesForPackage(pkg)
+            val report = Il2CppSnapshotDiffEngine.computeDiff(
+                baselineClasses = baseClasses,
+                targetClasses = currentClasses,
+                baselineLabel = baselineSnapshot.label,
+                targetLabel = "Current DB (${currentClasses.size} classes)",
+                searchFilter = searchFilter,
+                kindFilter = kindFilter
+            )
+            withContext(Dispatchers.Main) {
+                _diffReport.value = report
+                _isDiffing.value = false
+            }
+        }
+    }
+
+    fun compareTwoSnapshots(
+        context: Context,
+        baseline: Il2CppSnapshotMeta,
+        target: Il2CppSnapshotMeta,
+        searchFilter: String = "",
+        kindFilter: DiffEntryFilter = _diffKindFilter.value
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) { _isDiffing.value = true }
+            val db = getDbHelper(context)
+            val baseClasses = db.loadSnapshotClasses(baseline.id)
+            val targetClasses = db.loadSnapshotClasses(target.id)
+            val report = Il2CppSnapshotDiffEngine.computeDiff(
+                baselineClasses = baseClasses,
+                targetClasses = targetClasses,
+                baselineLabel = baseline.label,
+                targetLabel = target.label,
+                searchFilter = searchFilter,
+                kindFilter = kindFilter
+            )
+            withContext(Dispatchers.Main) {
+                _diffReport.value = report
+                _isDiffing.value = false
+            }
+        }
+    }
+
+    fun auditSelectedModuleScript(
+        context: Context,
+        baselineSnapshot: Il2CppSnapshotMeta? = null,
+        targetSnapshot: Il2CppSnapshotMeta? = null
+    ) {
+        val script = _selectedAuditScript.value ?: return
+        val pkg = _selectedApp.value?.packageName ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) { _isAuditingScript.value = true }
+            val db = getDbHelper(context)
+            val targetClasses = if (targetSnapshot != null) {
+                db.loadSnapshotClasses(targetSnapshot.id)
+            } else {
+                db.loadAllClassesForPackage(pkg).ifEmpty { _classes.value }
+            }
+            val targetLabel = targetSnapshot?.label ?: "Current Dump (${targetClasses.size} classes)"
+
+            // Resolve native target .so via NativeBinaryContextCache (with Split-APK fallback + shared PT_LOAD/UE4 VM cache)
+            val binaryCtx = resolveTargetNativeBinaryContext(context, pkg, script.content)
+            val targetSoFile = binaryCtx?.soFile
+            val (elfSymbols, elfScanSummary) = extractNativeElfSymbolsForScript(targetSoFile, script.content)
+
+            val aobResolver: ((String) -> List<Long>)? = binaryCtx?.let { ctx ->
+                { patternHex ->
+                    ctx.scanAobRvas(patternHex, maxResults = 3, executableOnly = true)
+                        .map { it.rva }
+                }
+            }
+            val prologueAobGenerator: ((Long) -> String?)? = binaryCtx?.let { ctx ->
+                { rva ->
+                    ctx.readPrologueAob(rva, instructionCount = 6)
+                }
+            }
+            // For UE4/UE5 native libraries, auto-calibrate VM helpers once (cached in NativeBinaryContext)
+            // and unwrap exec* Blueprint VM thunks to their real C++ native function RVAs.
+            val nativeThunkUnwrapper: ((Long) -> Long?)? = if (
+                binaryCtx != null &&
+                (binaryCtx.isUe4OrUe5 || _dumperEngine.value == DumperEngine.UE4)
+            ) {
+                val sampleRvas = targetClasses.asSequence()
+                    .flatMap { it.methods.asSequence() }
+                    .mapNotNull { ox.fzer0x.snakeloader.ai.AuditResolutionRequest.parseHex(it.offset) }
+                    .filter { it > 0x10000L }
+                    .distinct()
+                    .toList()
+                val vmHelpers = binaryCtx.getOrCalibrateUe4VmHelpers(sampleRvas)
+                if (vmHelpers.isNotEmpty()) {
+                    { execRva -> binaryCtx.unwrapUe4ExecThunkCached(execRva, vmHelpers) }
+                } else null
+            } else null
+
+            val report = if (baselineSnapshot != null) {
+                val baseClasses = db.loadSnapshotClasses(baselineSnapshot.id)
+                Il2CppSnapshotDiffEngine.auditScriptAgainstSnapshots(
+                    scriptId = script.id,
+                    scriptName = script.name,
+                    scriptContent = script.content,
+                    baselineClasses = baseClasses,
+                    targetClasses = targetClasses,
+                    baselineLabel = baselineSnapshot.label,
+                    targetLabel = targetLabel,
+                    elfSymbols = elfSymbols,
+                    elfScanSummary = elfScanSummary,
+                    aobResolver = aobResolver,
+                    prologueAobGenerator = prologueAobGenerator,
+                    nativeThunkUnwrapper = nativeThunkUnwrapper
+                )
+            } else {
+                Il2CppSnapshotDiffEngine.auditScriptAgainstCurrentDump(
+                    scriptId = script.id,
+                    scriptName = script.name,
+                    scriptContent = script.content,
+                    currentClasses = targetClasses,
+                    currentLabel = targetLabel,
+                    elfSymbols = elfSymbols,
+                    elfScanSummary = elfScanSummary,
+                    aobResolver = aobResolver,
+                    prologueAobGenerator = prologueAobGenerator,
+                    nativeThunkUnwrapper = nativeThunkUnwrapper
+                )
+            }
+
+            // Capture structural Mini-BinDiff fingerprints for verified/shifted method RVAs
+            // so future game updates can relocate stripped native functions deterministically!
+            if (binaryCtx != null && binaryCtx.segmentMap.is64Bit) {
+                runCatching {
+                    val captured = report.findings
+                        .asSequence()
+                        .filter {
+                            (it.severity == ox.fzer0x.snakeloader.data.ScriptAuditSeverity.VERIFIED ||
+                                it.severity == ox.fzer0x.snakeloader.data.ScriptAuditSeverity.SHIFTED) &&
+                                !it.kind.contains("Field", ignoreCase = true)
+                        }
+                        .mapNotNull { f ->
+                            val rva = ox.fzer0x.snakeloader.ai.AuditResolutionRequest.parseHex(f.newHex ?: f.oldHex)
+                                ?: return@mapNotNull null
+                            if (rva <= 0x10000L) return@mapNotNull null
+                            f.symbolName to rva
+                        }
+                        .distinctBy { it.second }
+                        .take(40)
+                        .mapNotNull { (sym, rva) ->
+                            ox.fzer0x.snakeloader.decompiler.FunctionFingerprintEngine.extractFingerprint(
+                                file = binaryCtx.soFile,
+                                rva = rva,
+                                symbolName = sym,
+                                moduleName = binaryCtx.moduleName,
+                                segmentMap = binaryCtx.segmentMap
+                            )
+                        }
+                        .toList()
+                    if (captured.isNotEmpty()) {
+                        db.saveFunctionFingerprints(pkg, binaryCtx.moduleName, captured)
+                    }
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                _scriptAuditReport.value = report
+                _isAuditingScript.value = false
+            }
+        }
+    }
+
+    private fun resolveTargetNativeBinaryContext(
+        context: Context,
+        packageName: String,
+        scriptContent: String
+    ): ox.fzer0x.snakeloader.decompiler.NativeBinaryContext? {
+        val moduleRegex = Regex("""["'](lib[A-Za-z0-9_.-]+\.so)["']""")
+        val targetLibName = moduleRegex.find(scriptContent)?.groupValues?.get(1)
+            ?: if (_dumperEngine.value == DumperEngine.UE4) "libUE4.so" else "libil2cpp.so"
+        return ox.fzer0x.snakeloader.decompiler.NativeBinaryContextCache.resolve(context, packageName, targetLibName)
+    }
+
+    private fun extractNativeElfSymbolsForScript(
+        targetSoFile: File?,
+        scriptContent: String
+    ): Pair<List<ox.fzer0x.snakeloader.data.ElfSymbolCandidate>, String> {
+        if (targetSoFile == null) {
+            return emptyList<ox.fzer0x.snakeloader.data.ElfSymbolCandidate>() to "Native .so not found in nativeLibraryDir"
+        }
+        return runCatching {
+            val propNameRegex = Regex("""\b([A-Za-z_][A-Za-z0-9_]{2,64})\s*[:=]\s*0[xX][0-9a-fA-F]{4,10}\b""")
+            val fallbackNameRegex = Regex("""\.([A-Za-z_][A-Za-z0-9_]{2,64})\s*\|\|\s*0[xX][0-9a-fA-F]{4,10}\b""")
+            val inlineCommentRegex = Regex("""0[xX][0-9a-fA-F]{4,10}[^\n]*//\s*([A-Za-z_][A-Za-z0-9_]{2,64})""")
+            val neededNames = LinkedHashSet<String>()
+            propNameRegex.findAll(scriptContent).forEach { neededNames.add(it.groupValues[1]) }
+            fallbackNameRegex.findAll(scriptContent).forEach { neededNames.add(it.groupValues[1]) }
+            inlineCommentRegex.findAll(scriptContent).forEach { neededNames.add(it.groupValues[1]) }
+            if (neededNames.isEmpty()) return@runCatching emptyList<ox.fzer0x.snakeloader.data.ElfSymbolCandidate>() to "ELF scan skipped (no named RVAs)"
+
+            val syms = ox.fzer0x.snakeloader.decompiler.ElfParser()
+                .extractNativeFunctionSymbols(targetSoFile, neededNames)
+            val summary = if (syms.isEmpty()) {
+                "ELF scanned ${targetSoFile.name}: 0 matching exports (binary stripped)"
+            } else {
+                "ELF scanned ${targetSoFile.name}: ${syms.size} native symbol(s) matched"
+            }
+            syms to summary
+        }.getOrElse { e ->
+            emptyList<ox.fzer0x.snakeloader.data.ElfSymbolCandidate>() to "ELF scan unavailable: ${e.message}"
+        }
+    }
+
+    fun saveRebasedModuleScript(
+        report: ScriptAuditReport,
+        overwriteOriginal: Boolean = false,
+        onComplete: (String) -> Unit
+    ) {
+        val rebased = report.rebasedScriptContent
+        if (rebased.isNullOrBlank()) {
+            onComplete("No auto-rebaseable offsets in this script.")
+            return
+        }
+        val original = scriptManager.getScripts().firstOrNull { it.id == report.scriptId }
+        if (original == null) {
+            onComplete("Original module not found.")
+            return
+        }
+        if (overwriteOriginal && !original.metadata.noEdit) {
+            scriptManager.updateScriptContent(original.id, rebased)
+            loadAvailableModules()
+            onComplete("Updated '${original.name}' with ${report.autoRebaseableCount} rebased offset(s).")
+        } else {
+            val copy = scriptManager.duplicateScript(original.id)
+            if (copy != null) {
+                scriptManager.updateScriptContent(copy.id, rebased)
+                loadAvailableModules()
+                onComplete("Saved rebased copy '${copy.name}' (${report.autoRebaseableCount} offset(s) updated).")
+            } else {
+                onComplete("Failed to create rebased copy.")
+            }
+        }
+    }
+
+    /**
+     * Launches the AI Agent in dedicated OFFSET_RESOLUTION mode for broken native offsets
+     * discovered by the Snapshot Diff Audit (no cheat generation, no blind game spawn).
+     */
+    fun startAuditOffsetResolution(
+        context: Context,
+        audit: ScriptAuditReport,
+        onlyFinding: ox.fzer0x.snakeloader.data.ScriptAuditFinding? = null
+    ) {
+        val app = _selectedApp.value
+        if (app == null) {
+            _errorMessage.value = "Please select a target application first!"
+            return
+        }
+        if (_selectedAiProvider.value == "GEMINI" && fridaManager.settings.geminiApiKey.isBlank()) {
+            _errorMessage.value = "Gemini API key is missing! Please configure it in Settings."
+            return
+        }
+
+        val originalScript = scriptManager.getScripts().firstOrNull { it.id == audit.scriptId }
+            ?: _selectedAuditScript.value
+        val scriptContent = originalScript?.content ?: audit.rebasedScriptContent ?: ""
+        val moduleRegex = Regex("""["'](lib[A-Za-z0-9_.-]+\.so)["']""")
+        val targetModule = moduleRegex.find(scriptContent)?.groupValues?.get(1)
+            ?: if (_dumperEngine.value == DumperEngine.UE4) "libUE4.so" else "libil2cpp.so"
+
+        val request = ox.fzer0x.snakeloader.ai.AuditResolutionRequest.fromAuditReport(
+            report = audit,
+            originalScriptContent = scriptContent,
+            targetPackage = app.packageName,
+            targetModule = targetModule,
+            onlyFindings = onlyFinding?.let { listOf(it) }
+        )
+
+        if (request.brokenFindings.isEmpty()) {
+            _errorMessage.value = "No broken offsets to resolve."
+            return
+        }
+
+        _aiGeneratedScript.value = ""
+        _aiAgentStatus.value = "Starting Offset-Resolution Agent ($targetModule)..."
+        _lastAuditResolution.value = null
+
+        autonomousAgentEngine.startAuditResolutionLoop(
+            context = context,
+            scope = viewModelScope,
+            request = request,
+            selectedProvider = _selectedAiProvider.value,
+            dbHelper = getDbHelper(context),
+            onTokenProgress = { tokens, partial ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (tokens < 0) {
+                        _aiAgentStatus.value = partial
+                    } else {
+                        _aiAgentStatus.value = "Offset Resolution: $tokens tokens..."
+                        _aiGeneratedScript.value = partial
+                    }
+                }
+            },
+            onResolutionComplete = { result ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    _aiAgentStatus.value = "Resolved ${result.resolvedCount}/${result.entries.size} offset(s) (${result.verifiedCount} binary-verified)."
+                    _aiGeneratedScript.value = result.patchedScriptContent
+                }
+            }
+        )
+    }
+
+    /**
+     * Applies a verified [AuditResolutionResult] back into the module script (copy or overwrite)
+     * and automatically triggers a fresh Snapshot Diff Audit so the user sees the updated status.
+     */
+    fun applyAuditResolutionResult(
+        context: Context,
+        result: ox.fzer0x.snakeloader.ai.AuditResolutionResult,
+        overwriteOriginal: Boolean = false,
+        onComplete: (String) -> Unit
+    ) {
+        val original = scriptManager.getScripts().firstOrNull { it.id == result.scriptId }
+        if (original == null) {
+            onComplete("Original module '${result.scriptName}' not found.")
+            return
+        }
+        val targetScript = if (overwriteOriginal && !original.metadata.noEdit) {
+            scriptManager.updateScriptContent(original.id, result.patchedScriptContent)
+            original
+        } else {
+            val copy = scriptManager.duplicateScript(original.id)
+            if (copy != null) {
+                scriptManager.updateScriptContent(copy.id, result.patchedScriptContent)
+                copy
+            } else {
+                onComplete("Failed to create patched copy.")
+                return
+            }
+        }
+        loadAvailableModules()
+        val refreshed = scriptManager.getScripts().firstOrNull { it.id == targetScript.id } ?: targetScript
+        _selectedAuditScript.value = refreshed
+        auditSelectedModuleScript(context)
+        val actionLabel = if (overwriteOriginal && !original.metadata.noEdit) "Updated" else "Saved patched copy"
+        onComplete("$actionLabel '${refreshed.name}' (${result.resolvedCount} resolved, ${result.verifiedCount} verified) & re-auditing...")
+    }
+
+    fun executeManualAgentTool(context: Context, tool: AgentTool, onComplete: ((AgentToolExecution) -> Unit)? = null) {
+        val pkg = _selectedApp.value?.packageName ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = autonomousAgentEngine.executeManualTool(
+                context = context,
+                targetPackage = pkg,
+                tool = tool,
+                dbHelper = getDbHelper(context)
+            )
+            withContext(Dispatchers.Main) {
+                onComplete?.invoke(result)
+            }
+        }
     }
 
     fun getClassHierarchy(context: Context, className: String): List<Il2CppClassData> {
@@ -873,6 +1679,11 @@ class Il2CppViewModel(
                 return@launch
             }
 
+            withContext(Dispatchers.Main) {
+                _aiGeneratedScript.value = ""
+                _aiAgentStatus.value = "Starting Autonomous Agent..."
+            }
+
             autonomousAgentEngine.startLoop(
                 context = context,
                 scope = viewModelScope,
@@ -889,8 +1700,12 @@ class Il2CppViewModel(
                 dbHelper = getDbHelper(context),
                 onTokenProgress = { tokens, partialCode ->
                     viewModelScope.launch(Dispatchers.Main) {
-                        _aiAgentStatus.value = "Live Token Inference: $tokens tokens generated..."
-                        _aiGeneratedScript.value = partialCode
+                        if (tokens < 0) {
+                            _aiAgentStatus.value = partialCode
+                        } else {
+                            _aiAgentStatus.value = "Live Token Inference: $tokens tokens generated..."
+                            _aiGeneratedScript.value = partialCode
+                        }
                     }
                 },
                 onScriptSaved = null
@@ -995,7 +1810,7 @@ class Il2CppViewModel(
                 ShellExecutor.execute("rm -f /data/data/$safePkg/cache/il2cpp_* /data/user/0/$safePkg/cache/il2cpp_* /data/local/tmp/il2cpp_* /data/data/$safePkg/cache/ue4_* /data/local/tmp/ue4_*", useRoot = true)
 
                 val rawScript = try {
-                    context.assets.open(currentEngine.assetName).bufferedReader().use { it.readText() }
+                    ox.fzer0x.snakeloader.utils.AssetScriptResolver.readScript(context, currentEngine.assetName)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to load script asset: ${currentEngine.assetName}", e)
                     withContext(Dispatchers.Main) {
@@ -1026,7 +1841,8 @@ class Il2CppViewModel(
                     return@launch
                 }
 
-                startLogPolling(context, app.packageName)
+                val inspectionStartEpochSec = System.currentTimeMillis() / 1000L
+                startLogPolling(context, app.packageName, inspectionStartEpochSec)
 
             } catch (e: Exception) {
                 Log.e(TAG, "Error in startInspection", e)
@@ -1038,7 +1854,11 @@ class Il2CppViewModel(
         }
     }
 
-    private fun startLogPolling(context: Context, packageName: String) {
+    private fun startLogPolling(
+        context: Context,
+        packageName: String,
+        inspectionStartEpochSec: Long = 0L
+    ) {
         pollJob?.cancel()
         pollJob = viewModelScope.launch(Dispatchers.IO) {
             val db = getDbHelper(context)
@@ -1047,6 +1867,9 @@ class Il2CppViewModel(
             var finished = false
 
             val maxAttempts = 360
+
+            var lastObservedBytes = -1L
+            var stableSizePolls = 0
 
             while (isActive && attempts < maxAttempts && !finished) {
                 delay(500)
@@ -1095,14 +1918,51 @@ class Il2CppViewModel(
                 if (attempts % 2 == 0) {
                     val donePaths = getPossibleDonePaths(packageName)
                     val isDone = donePaths.any { path ->
-                        val checkRes = ShellExecutor.execute("[ -f $path ] && echo yes", useRoot = true)
-                        checkRes.stdout.contains("yes")
+                        val checkRes = ShellExecutor.execute(
+                            "if [ -f '$path' ]; then stat -c %Y '$path' 2>/dev/null || echo 1; fi",
+                            useRoot = true
+                        )
+                        val mtime = checkRes.stdout.trim().toLongOrNull()
+                        mtime != null && (inspectionStartEpochSec <= 0L || mtime >= inspectionStartEpochSec - 2L)
                     }
 
                     if (isDone) {
                         finished = true
+                    } else {
+                        // Report live dump growth without re-parsing an incomplete/truncated JSON file
+                        var activeDumpPath: String? = null
+                        val sizeBytes = getPossibleDumpPaths(packageName).firstNotNullOfOrNull { path ->
+                            val szRes = ShellExecutor.execute(
+                                "if [ -s '$path' ]; then stat -c %s '$path' 2>/dev/null; fi",
+                                useRoot = true
+                            )
+                            szRes.stdout.trim().toLongOrNull()?.takeIf { it > 0L }?.also {
+                                activeDumpPath = path
+                            }
+                        }
+                        if (sizeBytes != null) {
+                            if (sizeBytes == lastObservedBytes) {
+                                stableSizePolls++
+                                // Fallback: if dump file stopped growing and already ends with closing ']', finish immediately
+                                if (stableSizePolls >= 5 && activeDumpPath != null) {
+                                    val tailRes = ShellExecutor.execute(
+                                        "tail -c 16 '$activeDumpPath' 2>/dev/null",
+                                        useRoot = true
+                                    )
+                                    if (tailRes.stdout.trim().endsWith("]")) {
+                                        finished = true
+                                    }
+                                }
+                            } else {
+                                lastObservedBytes = sizeBytes
+                                stableSizePolls = 0
+                            }
+                            val mb = sizeBytes / (1024.0 * 1024.0)
+                            withContext(Dispatchers.Main) {
+                                _statusText.value = String.format(java.util.Locale.US, "Dumping metadata... %.1f MB written", mb)
+                            }
+                        }
                     }
-                    loadPartialOrFullDump(context, packageName, isFinal = finished)
                 }
             }
 
@@ -1114,16 +1974,17 @@ class Il2CppViewModel(
         withContext(Dispatchers.IO) {
             val db = getDbHelper(context)
             val possiblePaths = getPossibleDumpPaths(packageName)
-            val tempLocalFile = File("/data/data/ox.fzer0x.snakeloader/cache/il2cpp_temp_dump.json")
+            val tempLocalFile = File(context.cacheDir, "il2cpp_temp_dump.json")
             tempLocalFile.parentFile?.mkdirs()
 
             var copied = false
             for (path in possiblePaths) {
                 val tempPath = tempLocalFile.absolutePath
-                val copyCmd = "cp -f '$path' '$tempPath' 2>/dev/null && chmod 666 '$tempPath' 2>/dev/null"
-                ShellExecutor.execute(copyCmd, useRoot = true)
+                // Use cat redirection so destination inherits ReShift's cache dir ownership/SELinux context
+                val copyCmd = "if [ -s '$path' ]; then cat '$path' > '$tempPath' && chmod 666 '$tempPath' && echo COPIED; fi"
+                val copyRes = ShellExecutor.execute(copyCmd, useRoot = true)
 
-                if (tempLocalFile.exists() && tempLocalFile.length() > 5) {
+                if ((copyRes.stdout.contains("COPIED") || tempLocalFile.exists()) && tempLocalFile.length() > 5) {
                     copied = true
                     Log.d(TAG, "Copied dump file from $path (${tempLocalFile.length()} bytes)")
                     break
@@ -1133,7 +1994,11 @@ class Il2CppViewModel(
             if (copied && tempLocalFile.exists() && tempLocalFile.length() > 5) {
                 try {
                     val fileLength = tempLocalFile.length()
-                    Log.d(TAG, "Streaming JSON dump file into SQLite DB from ${tempLocalFile.absolutePath} (${fileLength / 1024 / 1024} MB)...")
+                    val mbStr = String.format(java.util.Locale.US, "%.1f", fileLength / (1024.0 * 1024.0))
+                    Log.d(TAG, "Streaming JSON dump file into SQLite DB from ${tempLocalFile.absolutePath} ($mbStr MB)...")
+                    withContext(Dispatchers.Main) {
+                        _statusText.value = "Indexing $mbStr MB dump into SQLite DB..."
+                    }
 
                     val batch = mutableListOf<Il2CppClassData>()
                     var parseCount = 0
@@ -1153,11 +2018,31 @@ class Il2CppViewModel(
                                             if (batch.size >= 500) {
                                                 db.insertClassesBatch(packageName, batch)
                                                 batch.clear()
+                                                if (parseCount % 2500 == 0) {
+                                                    val currentParsed = parseCount
+                                                    withContext(Dispatchers.Main) {
+                                                        _dumpProgress.intValue = currentParsed
+                                                        _statusText.value = "Indexing SQLite DB... $currentParsed classes"
+                                                    }
+                                                }
                                             }
                                         }
+                                    } catch (e: com.google.gson.stream.MalformedJsonException) {
+                                        Log.w(TAG, "Malformed/truncated JSON at item $parseCount, stopping stream: ${e.message}")
+                                        break
+                                    } catch (e: java.io.EOFException) {
+                                        Log.w(TAG, "Reached EOF at item $parseCount, stopping stream: ${e.message}")
+                                        break
                                     } catch (e: Exception) {
                                         Log.w(TAG, "Skipping class item in JsonReader: ${e.message}")
-                                        try { jsonReader.skipValue() } catch (ex: Exception) {}
+                                        val skipped = try {
+                                            jsonReader.skipValue()
+                                            true
+                                        } catch (ex: Exception) {
+                                            Log.w(TAG, "Cannot recover JsonReader stream after error, breaking: ${ex.message}")
+                                            false
+                                        }
+                                        if (!skipped) break
                                     }
                                 }
                                 try { jsonReader.endArray() } catch (e: Exception) {}
@@ -1493,28 +2378,59 @@ class Il2CppViewModel(
         }
     }
 
-    fun saveGeneratedScriptAsJs(context: Context, scriptCode: String): String? {
+    fun saveGeneratedScriptAsJs(
+        context: Context,
+        scriptCode: String,
+        customName: String? = null,
+        assignToTargetApp: Boolean = true
+    ): String? {
         if (scriptCode.isBlank()) return null
         return try {
-            val appPkg = _selectedApp.value?.packageName ?: "app"
-            val fileName = "il2cpp_ai_${appPkg}_hook.js"
+            val app = _selectedApp.value
+            val appPkg = app?.packageName ?: "app"
+            val appLabel = app?.label ?: appPkg
+            val engineTag = _dumperEngine.value.displayName
+            val finalName = customName?.trim()?.takeIf { it.isNotBlank() }
+                ?: "$appLabel AI Script ($engineTag)"
+            val safeFileStem = finalName.lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9_]+"), "_")
+                .trim('_')
+                .ifBlank { "ai_script" }
+            val fileName = "${safeFileStem}_${System.currentTimeMillis() % 100000}.js"
             val file = File(context.getExternalFilesDir(null), fileName)
-            file.writeText(scriptCode)
+
+            val contentWithHeader = if (scriptCode.contains("Target:") || scriptCode.contains("@name")) {
+                scriptCode
+            } else {
+                buildString {
+                    appendLine("/**")
+                    appendLine(" * $finalName")
+                    appendLine(" * Target: $appPkg")
+                    appendLine(" * @description AI-generated Frida script ($engineTag)")
+                    appendLine(" * @author ReShift AI Agent")
+                    appendLine(" */")
+                    appendLine()
+                    append(scriptCode)
+                }
+            }
+            file.writeText(contentWithHeader)
 
             scriptManager.initialize()
 
             val downloadedScript = DownloadedScript(
                 id = "ai/${System.currentTimeMillis()}/$fileName",
-                name = "IL2CPP AI Patch ($appPkg)",
-                content = scriptCode,
-                repository = "IL2CPP AI Generator",
+                name = finalName,
+                content = contentWithHeader,
+                repository = "ReShift AI Agent",
                 path = file.absolutePath,
-                description = "AI-generated Frida hook for $appPkg",
+                description = "AI-generated Frida script for $appLabel ($appPkg)",
                 isEnabled = true
             )
             scriptManager.addScript(downloadedScript)
-            scriptManager.assignScriptToApp(appPkg, downloadedScript.id)
-
+            if (assignToTargetApp && app != null) {
+                scriptManager.assignScriptToApp(appPkg, downloadedScript.id)
+            }
+            loadAvailableModules()
             file.absolutePath
         } catch (e: Exception) {
             Log.e(TAG, "Save JS file error", e)

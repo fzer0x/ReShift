@@ -72,9 +72,37 @@ fun DexDecompilerScreen(
     val generatedScript by viewModel.generatedScript.collectAsState()
     val r2Commands by viewModel.r2Commands.collectAsState()
 
+    val allJniMappings by viewModel.jniMappings.collectAsState()
+    val allUnpackedDex by viewModel.unpackedDexFiles.collectAsState()
+    val activeUnpackedDexName by viewModel.activeUnpackedDexName.collectAsState()
+    val isRuntimeTracing by viewModel.isRuntimeTracing.collectAsState()
+
+    val activePkg = selectedApp?.packageName.orEmpty()
+    val filteredJniMappings = remember(allJniMappings, activePkg, searchQuery) {
+        allJniMappings
+            .filter { activePkg.isBlank() || it.packageName == activePkg || it.packageName == "unknown.package" }
+            .filter { m ->
+                searchQuery.isBlank() ||
+                    m.normalizedClassName.contains(searchQuery, ignoreCase = true) ||
+                    m.methodName.contains(searchQuery, ignoreCase = true) ||
+                    m.moduleName.contains(searchQuery, ignoreCase = true) ||
+                    m.rvaHex.contains(searchQuery, ignoreCase = true)
+            }
+    }
+    val filteredUnpackedDex = remember(allUnpackedDex, activePkg, searchQuery) {
+        allUnpackedDex
+            .filter { activePkg.isBlank() || it.packageName == activePkg || it.packageName == "unknown.package" }
+            .filter { d ->
+                searchQuery.isBlank() ||
+                    d.fileName.contains(searchQuery, ignoreCase = true) ||
+                    d.source.contains(searchQuery, ignoreCase = true)
+            }
+    }
+
     var showAppPicker by remember { mutableStateOf(false) }
     var showHookStudioDialog by remember { mutableStateOf(false) }
     var showInspectorDialog by remember { mutableStateOf(false) }
+    var inspectAsNativeOverride by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.loadApps(context)
@@ -150,21 +178,28 @@ fun DexDecompilerScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Compact Mode Selector Segmented Buttons
+                        // Compact Mode Selector Segmented Buttons (DEX / ELF / LIVE)
                         SingleChoiceSegmentedButtonRow(modifier = Modifier.height(32.dp)) {
                             SegmentedButton(
                                 selected = decompilerMode == DecompilerMode.DEX_CLASSES,
                                 onClick = { viewModel.setMode(context, DecompilerMode.DEX_CLASSES) },
-                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3)
                             ) {
-                                Text("DEX", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                Text("DEX", fontSize = 9.sp, fontWeight = FontWeight.Bold)
                             }
                             SegmentedButton(
                                 selected = decompilerMode == DecompilerMode.NATIVE_ELF,
                                 onClick = { viewModel.setMode(context, DecompilerMode.NATIVE_ELF) },
-                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3)
                             ) {
-                                Text("ELF (.so)", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                Text("ELF", fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            }
+                            SegmentedButton(
+                                selected = decompilerMode == DecompilerMode.RUNTIME_UNPACK,
+                                onClick = { viewModel.setMode(context, DecompilerMode.RUNTIME_UNPACK) },
+                                shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3)
+                            ) {
+                                Text("LIVE", fontSize = 9.sp, fontWeight = FontWeight.Bold)
                             }
                         }
 
@@ -269,6 +304,40 @@ fun DexDecompilerScreen(
                 }
             } else {
                 if (decompilerMode == DecompilerMode.DEX_CLASSES) {
+                    if (activeUnpackedDexName != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Unpacked DEX: $activeUnpackedDexName",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { viewModel.resetToApkDex(context) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("Reset APK", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
                     // DEX Classes Package Hierarchy Tree List
                     LazyColumn(
                         modifier = Modifier
@@ -286,6 +355,7 @@ fun DexDecompilerScreen(
                                     onSelectClass = { viewModel.selectDexClass(it) },
                                     onSelectMethod = { method ->
                                         viewModel.selectDexMethod(method)
+                                        inspectAsNativeOverride = false
                                         showInspectorDialog = true
                                     }
                                 )
@@ -298,12 +368,47 @@ fun DexDecompilerScreen(
                                     onSelect = { viewModel.selectDexClass(klass) },
                                     onSelectMethod = { method ->
                                         viewModel.selectDexMethod(method)
+                                        inspectAsNativeOverride = false
                                         showInspectorDialog = true
                                     }
                                 )
                             }
                         }
                     }
+                } else if (decompilerMode == DecompilerMode.RUNTIME_UNPACK) {
+                    RuntimeUnpackPanel(
+                        jniMappings = filteredJniMappings,
+                        unpackedDexFiles = filteredUnpackedDex,
+                        isTracing = isRuntimeTracing,
+                        onLaunchTrace = {
+                            viewModel.startRuntimeJniAndDexTrace(context, fridaManager) { ok ->
+                                Toast.makeText(
+                                    context,
+                                    if (ok) "JNI & DEX Unpacker injected!" else "Failed to launch runtime unpacker",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onPullDex = { viewModel.pullUnpackedDexFiles(context) },
+                        onClear = { viewModel.clearRuntimeCaptures(context) },
+                        onDisassembleJni = { mapping ->
+                            viewModel.inspectJniMapping(mapping) {
+                                inspectAsNativeOverride = true
+                                showInspectorDialog = true
+                            }
+                        },
+                        onHookJni = { mapping ->
+                            viewModel.prepareJniHookScript(mapping) {
+                                showHookStudioDialog = true
+                            }
+                        },
+                        onOpenDex = { artifact ->
+                            viewModel.openUnpackedDex(context, artifact)
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .weight(1f)
+                    )
                 } else {
                     // Native ELF Shared Libraries List
                     LazyColumn(
@@ -319,11 +424,13 @@ fun DexDecompilerScreen(
                                 selectedSymbol = selectedElfSymbol,
                                 onSelectLibrary = {
                                     viewModel.selectElfLibrary(context, lib) {
+                                        inspectAsNativeOverride = true
                                         showInspectorDialog = true
                                     }
                                 },
                                 onSelectSymbol = { sym ->
                                     viewModel.selectElfSymbol(sym)
+                                    inspectAsNativeOverride = true
                                     showInspectorDialog = true
                                 }
                             )
@@ -347,13 +454,16 @@ fun DexDecompilerScreen(
 
     if (showInspectorDialog) {
         DecompilerInspectorDialog(
-            isNativeMode = (decompilerMode == DecompilerMode.NATIVE_ELF),
+            isNativeMode = (decompilerMode == DecompilerMode.NATIVE_ELF) || inspectAsNativeOverride,
             dexClass = selectedDexClass,
             dexMethod = selectedDexMethod,
             elfLibrary = selectedElfLibrary,
             elfSymbol = selectedElfSymbol,
             r2Commands = r2Commands,
-            onDismiss = { showInspectorDialog = false }
+            onDismiss = {
+                showInspectorDialog = false
+                inspectAsNativeOverride = false
+            }
         )
     }
 
@@ -370,6 +480,259 @@ fun DexDecompilerScreen(
             },
             onDismiss = { showHookStudioDialog = false }
         )
+    }
+}
+
+@Composable
+fun RuntimeUnpackPanel(
+    jniMappings: List<JniNativeMapping>,
+    unpackedDexFiles: List<UnpackedDexArtifact>,
+    isTracing: Boolean,
+    onLaunchTrace: () -> Unit,
+    onPullDex: () -> Unit,
+    onClear: () -> Unit,
+    onDisassembleJni: (JniNativeMapping) -> Unit,
+    onHookJni: (JniNativeMapping) -> Unit,
+    onOpenDex: (UnpackedDexArtifact) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var subTab by remember { mutableStateOf(0) }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Control Bar: Launch Tracer / Pull Dumped DEXs / Clear
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = onLaunchTrace,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+            ) {
+                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = if (isTracing) "Re-Inject Tracer" else "Trace JNI + Unpack",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onPullDex,
+                modifier = Modifier.height(38.dp),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+            ) {
+                Icon(Icons.Default.Download, null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Pull DEX", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+
+            IconButton(
+                onClick = onClear,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(Icons.Default.DeleteSweep, "Clear captures", modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // Sub-Tab Selector: RegisterNatives vs Unpacked DEXs
+        PrimaryTabRow(
+            selectedTabIndex = subTab,
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+            divider = {}
+        ) {
+            Tab(
+                selected = subTab == 0,
+                onClick = { subTab = 0 },
+                text = { Text("JNI RegisterNatives (${jniMappings.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            )
+            Tab(
+                selected = subTab == 1,
+                onClick = { subTab = 1 },
+                text = { Text("Unpacked DEXs (${unpackedDexFiles.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            )
+        }
+
+        if (subTab == 0) {
+            if (jniMappings.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No RegisterNatives bindings captured yet.\nTap 'Trace JNI + Unpack' to intercept ART JNI bindings live.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(jniMappings, key = { it.uniqueKey }) { mapping ->
+                        Card(
+                            shape = ReShiftCardShape,
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "${mapping.shortClassName}.${mapping.methodName}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "${mapping.normalizedClassName}${mapping.signature}",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                    shape = ReShiftBadgeShape
+                                ) {
+                                    Text(
+                                        text = "${mapping.moduleName} + ${mapping.rvaHex}",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onDisassembleJni(mapping) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(32.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Memory, null, modifier = Modifier.size(13.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Capstone Disasm", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onHookJni(mapping) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(32.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Code, null, modifier = Modifier.size(13.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Hook JNI RVA", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (unpackedDexFiles.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No unpacked DEX files yet.\nTap 'Trace JNI + Unpack' then 'Pull DEX' to decompile runtime-decrypted DEXs.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(unpackedDexFiles, key = { it.uniqueKey }) { artifact ->
+                        Card(
+                            shape = ReShiftCardShape,
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = artifact.fileName,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${artifact.formattedSize} • ${artifact.classCount} classes • ${artifact.magic}",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "Source: ${artifact.source}",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { onOpenDex(artifact) },
+                                    modifier = Modifier.height(34.dp),
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Decompile", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

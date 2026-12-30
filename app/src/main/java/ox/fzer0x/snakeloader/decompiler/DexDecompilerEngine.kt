@@ -165,12 +165,172 @@ class DexDecompilerEngine(private val context: Context) {
             dexParser.parseApkDexClasses(apkPath, searchQuery, limit)
         }
 
-        if (parsedClasses.isNotEmpty()) {
+        val classes = if (parsedClasses.isNotEmpty()) {
             parsedClasses
         } else {
             // Synthetic fallback parser for target APK inspection
             createFallbackDexClasses(packageName, searchQuery)
         }
+        enrichDexClassesWithJniMappings(packageName, classes)
+    }
+
+    /**
+     * Parses a runtime-unpacked standalone `.dex` file using Zero-Copy [DexParser.parseDexFile]
+     * and enriches methods with any live `RegisterNatives` JNI bindings.
+     */
+    suspend fun inspectUnpackedDexFile(
+        dexFile: File,
+        packageName: String,
+        searchQuery: String = "",
+        limit: Int = 400
+    ): List<DexClassData> = withContext(Dispatchers.IO) {
+        val parsed = dexParser.parseDexFile(dexFile, searchQuery, limit)
+        enrichDexClassesWithJniMappings(packageName, parsed)
+    }
+
+    private fun enrichDexClassesWithJniMappings(
+        packageName: String,
+        classes: List<DexClassData>
+    ): List<DexClassData> {
+        val pkgMappings = RuntimeUnpackRegistry.getJniMappingsForPackage(packageName)
+        if (pkgMappings.isEmpty()) return classes
+
+        val byClass = pkgMappings.groupBy { it.normalizedClassName }
+        return classes.map { klass ->
+            val classMappings = byClass[klass.fullName] ?: return@map klass
+            val enrichedMethods = klass.methods.map { method ->
+                val matched = classMappings.filter { it.methodName == method.name }
+                if (matched.isEmpty()) {
+                    method
+                } else {
+                    val jniTags = matched.map { it.formatXrefTag() }
+                    method.copy(
+                        isNative = true,
+                        xrefs = (jniTags + method.xrefs).distinct()
+                    )
+                }
+            }
+            klass.copy(methods = enrichedMethods)
+        }
+    }
+
+    /**
+     * Directly disassembles a dynamically registered `RegisterNatives` JNI target via Capstone.
+     */
+    suspend fun disassembleJniMapping(
+        packageName: String,
+        mapping: JniNativeMapping
+    ): ElfSymbolData = withContext(Dispatchers.IO) {
+        val apkPath = extractApkPath(packageName)
+        val elfModule = elfParser.parseElfModule(packageName, apkPath, mapping.moduleName, limit = 1)
+        val elfBytes = elfParser.extractElfBytes(apkPath, mapping.moduleName)
+        val rvaLong = parseHexLong(mapping.rvaHex)
+        val symArch = AsmArch.fromElfArchitecture(elfModule.architecture, elfModule.is64Bit, rvaLong)
+        val alignedOffset = if (symArch == AsmArch.THUMB) (rvaLong and -2L) else rvaLong
+
+        val realBytes = if (elfBytes != null && alignedOffset >= 0 && alignedOffset < elfBytes.size) {
+            val maxLen = Math.min(256, elfBytes.size - alignedOffset.toInt())
+            elfBytes.copyOfRange(alignedOffset.toInt(), alignedOffset.toInt() + maxLen)
+        } else {
+            ByteArray(0)
+        }
+
+        val disasm = if (realBytes.isNotEmpty()) {
+            arm64Disassembler.disassemble(realBytes, alignedOffset, arch = symArch, maxInstructions = 64)
+        } else {
+            listOf(
+                DisassemblyLine(
+                    addressHex = mapping.rvaHex,
+                    bytesHex = "RUNTIME",
+                    mnemonic = "JNI",
+                    operands = "${mapping.moduleName} + ${mapping.rvaHex}",
+                    comment = "// Binary bytes not found in static APK (runtime-loaded or packed .so); attach via Frida to inspect live memory"
+                )
+            )
+        }
+
+        val symName = "${mapping.shortClassName}_${mapping.methodName}"
+        val pseudoCode = arm64Disassembler.generatePseudoCode(symName, disasm)
+        val hexDump = if (realBytes.isNotEmpty()) {
+            hexDumpEngine.generateHexDumpString(realBytes, alignedOffset)
+        } else {
+            "// Runtime-only JNI pointer ${mapping.fnPtrHex} (${mapping.moduleName}+${mapping.rvaHex})"
+        }
+
+        val xrefs = buildList {
+            add("jni-caller: ${mapping.normalizedClassName}.${mapping.methodName}${mapping.signature}")
+            disasm.mapNotNull { it.branchTargetAddress }.forEach { add("callee: $it") }
+        }.distinct()
+
+        ElfSymbolData(
+            name = symName,
+            demangledName = "${mapping.normalizedClassName}.${mapping.methodName}${mapping.signature}",
+            offsetHex = mapping.rvaHex,
+            virtAddrHex = mapping.fnPtrHex.ifBlank { mapping.rvaHex },
+            type = "JNI_REG",
+            bind = "REGISTER_NATIVES",
+            section = ".text",
+            size = realBytes.size.toLong(),
+            disassemblyLines = disasm,
+            hexDumpPreview = hexDump,
+            pseudoCode = pseudoCode,
+            xrefs = xrefs,
+            r2Command = "pdf @ ${mapping.rvaHex}"
+        )
+    }
+
+    /**
+     * Generates a Frida Native Interceptor snippet targeting a dynamically registered JNI RVA.
+     */
+    fun generateJniMappingFridaHook(packageName: String, mapping: JniNativeMapping): String {
+        val appTag = packageName.substringAfterLast(".").uppercase().replace(Regex("[^A-Z0-9_]"), "_").ifBlank { "TARGET_APP" }
+        return """
+/**
+ * Frida JNI RegisterNatives Hook (ReShift Auto-Mapper)
+ * Target App   : $packageName
+ * Java Method  : ${mapping.normalizedClassName}.${mapping.methodName}${mapping.signature}
+ * Native Target: ${mapping.moduleName} + ${mapping.rvaHex}
+ */
+'use strict';
+
+(function() {
+    const TAG = "$appTag";
+    const MODULE_NAME = "${mapping.moduleName}";
+    const TARGET_RVA = ptr("${mapping.rvaHex}");
+
+    function attachTarget(mod) {
+        const targetAddr = mod.base.add(TARGET_RVA);
+        console.log("[" + TAG + "] Hooking JNI ${mapping.shortClassName}.${mapping.methodName} @ " + targetAddr + " (" + MODULE_NAME + "+" + TARGET_RVA + ")");
+        Interceptor.attach(targetAddr, {
+            onEnter(args) {
+                // args[0] = JNIEnv*, args[1] = jobject/jclass, args[2..] = Java args
+                console.log("[" + TAG + "] [ENTER] ${mapping.normalizedClassName}.${mapping.methodName}() env=" + args[0] + " this/cls=" + args[1] + " arg0=" + args[2]);
+            },
+            onLeave(retval) {
+                console.log("[" + TAG + "] [LEAVE] ${mapping.normalizedClassName}.${mapping.methodName}() -> " + retval);
+            }
+        });
+    }
+
+    const mod = Process.findModuleByName(MODULE_NAME);
+    if (mod) {
+        attachTarget(mod);
+    } else {
+        const dlopen = Module.findExportByName(null, "android_dlopen_ext") || Module.findExportByName(null, "dlopen");
+        if (dlopen) {
+            const listener = Interceptor.attach(dlopen, {
+                onLeave() {
+                    const loaded = Process.findModuleByName(MODULE_NAME);
+                    if (loaded) {
+                        listener.detach();
+                        attachTarget(loaded);
+                    }
+                }
+            });
+        }
+    }
+})();
+        """.trimIndent()
     }
 
     /**
@@ -208,9 +368,11 @@ class DexDecompilerEngine(private val context: Context) {
                     xrefs = listOf("callee: system.linker64@${sym.name}")
                 )
             } else {
-                val realBytes = if (elfBytes != null && offsetLong > 0 && offsetLong < elfBytes.size) {
-                    val maxLen = Math.min(128, elfBytes.size - offsetLong.toInt())
-                    elfBytes.copyOfRange(offsetLong.toInt(), offsetLong.toInt() + maxLen)
+                val symArch = AsmArch.fromElfArchitecture(module.architecture, module.is64Bit, offsetLong)
+                val alignedOffset = if (symArch == AsmArch.THUMB) (offsetLong and -2L) else offsetLong
+                val realBytes = if (elfBytes != null && alignedOffset > 0 && alignedOffset < elfBytes.size) {
+                    val maxLen = Math.min(256, elfBytes.size - alignedOffset.toInt())
+                    elfBytes.copyOfRange(alignedOffset.toInt(), alignedOffset.toInt() + maxLen)
                 } else {
                     byteArrayOf(
                         0xFD.toByte(), 0x7B.toByte(), 0xC1.toByte(), 0xA9.toByte(), // STP x29, x30, [sp, #-32]!
@@ -220,9 +382,9 @@ class DexDecompilerEngine(private val context: Context) {
                     )
                 }
 
-                val disassembly = arm64Disassembler.disassembleArm64(realBytes, offsetLong, maxInstructions = 16)
+                val disassembly = arm64Disassembler.disassemble(realBytes, alignedOffset, arch = symArch, maxInstructions = 64)
                 val pseudoCode = arm64Disassembler.generatePseudoCode(sym.name, disassembly)
-                val hexDump = hexDumpEngine.generateHexDumpString(realBytes, offsetLong)
+                val hexDump = hexDumpEngine.generateHexDumpString(realBytes, alignedOffset)
 
                 val calleeXrefs = disassembly.mapNotNull { line ->
                     line.branchTargetAddress?.let { target -> "callee: $target" }
@@ -237,7 +399,37 @@ class DexDecompilerEngine(private val context: Context) {
             }
         }
 
-        module.copy(symbols = initialSymbols)
+        // Cross-link and inject dynamically discovered RegisterNatives JNI symbols (even in stripped .so binaries)
+        val jniForModule = RuntimeUnpackRegistry.getJniMappingsForModule(packageName, libraryPathOrName)
+        if (jniForModule.isEmpty()) {
+            return@withContext module.copy(symbols = initialSymbols)
+        }
+
+        val existingOffsets = initialSymbols.map { parseHexLong(it.offsetHex) }.toMutableSet()
+        val linkedSymbols = initialSymbols.map { sym ->
+            val off = parseHexLong(sym.offsetHex)
+            val callers = jniForModule.filter { parseHexLong(it.rvaHex) == off }
+            if (callers.isEmpty()) sym
+            else sym.copy(
+                xrefs = (callers.map { "jni-caller: ${it.normalizedClassName}.${it.methodName}${it.signature}" } + sym.xrefs).distinct()
+            )
+        }.toMutableList()
+
+        for (mapping in jniForModule) {
+            val rvaLong = parseHexLong(mapping.rvaHex)
+            if (rvaLong > 0L && rvaLong !in existingOffsets) {
+                val matchesQuery = searchQuery.isBlank() ||
+                    mapping.normalizedClassName.contains(searchQuery, ignoreCase = true) ||
+                    mapping.methodName.contains(searchQuery, ignoreCase = true) ||
+                    mapping.rvaHex.contains(searchQuery, ignoreCase = true)
+                if (matchesQuery) {
+                    existingOffsets.add(rvaLong)
+                    linkedSymbols.add(0, disassembleJniMapping(packageName, mapping))
+                }
+            }
+        }
+
+        module.copy(symbols = linkedSymbols)
     }
 
     /**

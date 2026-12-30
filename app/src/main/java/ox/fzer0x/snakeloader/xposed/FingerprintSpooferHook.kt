@@ -45,7 +45,12 @@ object FingerprintSpooferHook {
         serial: String,
         releaseVersion: String,
         sdkInt: Int,
-        securityPatch: String
+        securityPatch: String,
+        glVendor: String,
+        glRenderer: String,
+        spoofGpu: Boolean,
+        hideProcAndRoot: Boolean,
+        spoofVerifiedBoot: Boolean
     )
 
     private var isNativeLoaded = false
@@ -66,10 +71,15 @@ object FingerprintSpooferHook {
                 profile.serial,
                 profile.releaseVersion,
                 profile.sdkInt,
-                profile.securityPatch
+                profile.securityPatch,
+                profile.glVendor,
+                profile.glRenderer,
+                profile.isNativeGpuSpoofEnabled,
+                profile.isProcAndRootHidingEnabled,
+                profile.isVerifiedBootSpoofEnabled
             )
             isNativeLoaded = true
-            XposedBridge.log("[ReShift Vector Spoofer] Native C/C++ libc spoofer initialized successfully")
+            XposedBridge.log("[ReShift Vector Spoofer] Native Spoofer 2.0 initialized successfully")
         } catch (t: Throwable) {
             // Native library loading optional depending on architecture / process context
         }

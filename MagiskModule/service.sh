@@ -35,7 +35,11 @@ if [ "$STEALTH_MODE" -eq 1 ]; then
     LOG_FILE="/data/adb/reshift/frida_boot.log"
     mkdir -p /data/adb/reshift
     mkdir -p /data/adb/reshift/scripts
-    chmod 755 /data/adb/reshift/scripts
+    chmod 700 /data/adb/reshift
+    chmod 700 /data/adb/reshift/scripts
+    # Scrub legacy /data/local/tmp artifacts whenever Stealth Mode is active
+    rm -f /data/local/tmp/frida-server /data/local/tmp/frida-inject /data/local/tmp/frida \
+          /data/local/tmp/config.sh /data/local/tmp/frida_boot.log /data/local/tmp/script.js 2>/dev/null || true
 else
     LOG_FILE="/data/local/tmp/frida_boot.log"
 fi
@@ -51,25 +55,34 @@ else
     log_info "Stealth Mode INACTIVE: Using standard parameters ($FRIDA_SERVER_NAME:$FRIDA_PORT)"
 fi
 
-# Sync runtime-managed binaries between /data/adb/reshift and /data/local/tmp
+# Ensure runtime-managed binaries have valid permissions; only mirror to /data/local/tmp when Stealth Mode is OFF
 for BIN in frida-server frida-inject frida; do
     if [ -f "/data/adb/reshift/$BIN" ]; then
         chmod 755 "/data/adb/reshift/$BIN"
         restorecon "/data/adb/reshift/$BIN" 2>/dev/null || true
-        if [ ! -f "/data/local/tmp/$BIN" ] || [ "/data/adb/reshift/$BIN" -nt "/data/local/tmp/$BIN" ]; then
-            cp -f "/data/adb/reshift/$BIN" "/data/local/tmp/$BIN"
-            chmod 755 "/data/local/tmp/$BIN"
-            chown root:shell "/data/local/tmp/$BIN" 2>/dev/null || chown 0:2000 "/data/local/tmp/$BIN" 2>/dev/null
-            restorecon "/data/local/tmp/$BIN" 2>/dev/null || true
-            log_info "Synced $BIN from /data/adb/reshift/ to /data/local/tmp/$BIN"
+        if [ "$STEALTH_MODE" -eq 0 ]; then
+            if [ ! -f "/data/local/tmp/$BIN" ] || [ "/data/adb/reshift/$BIN" -nt "/data/local/tmp/$BIN" ]; then
+                cp -f "/data/adb/reshift/$BIN" "/data/local/tmp/$BIN"
+                chmod 755 "/data/local/tmp/$BIN"
+                chown root:shell "/data/local/tmp/$BIN" 2>/dev/null || chown 0:2000 "/data/local/tmp/$BIN" 2>/dev/null
+                restorecon "/data/local/tmp/$BIN" 2>/dev/null || true
+                log_info "Synced $BIN from /data/adb/reshift/ to /data/local/tmp/$BIN"
+            fi
         fi
     elif [ -f "$MODDIR/$BIN" ]; then
-        if [ ! -f "/data/local/tmp/$BIN" ] || [ "$MODDIR/$BIN" -nt "/data/local/tmp/$BIN" ]; then
-            cp -f "$MODDIR/$BIN" "/data/local/tmp/$BIN"
-            chmod 755 "/data/local/tmp/$BIN"
-            chown root:shell "/data/local/tmp/$BIN" 2>/dev/null || chown 0:2000 "/data/local/tmp/$BIN" 2>/dev/null
-            restorecon "/data/local/tmp/$BIN" 2>/dev/null || true
-            log_info "Synced $BIN from module to /data/local/tmp/$BIN"
+        if [ "$STEALTH_MODE" -eq 0 ]; then
+            if [ ! -f "/data/local/tmp/$BIN" ] || [ "$MODDIR/$BIN" -nt "/data/local/tmp/$BIN" ]; then
+                cp -f "$MODDIR/$BIN" "/data/local/tmp/$BIN"
+                chmod 755 "/data/local/tmp/$BIN"
+                chown root:shell "/data/local/tmp/$BIN" 2>/dev/null || chown 0:2000 "/data/local/tmp/$BIN" 2>/dev/null
+                restorecon "/data/local/tmp/$BIN" 2>/dev/null || true
+                log_info "Synced $BIN from module to /data/local/tmp/$BIN"
+            fi
+        else
+            cp -f "$MODDIR/$BIN" "/data/adb/reshift/$BIN"
+            chmod 755 "/data/adb/reshift/$BIN"
+            restorecon "/data/adb/reshift/$BIN" 2>/dev/null || true
+            log_info "Staged $BIN into /data/adb/reshift/$BIN (Stealth Mode)"
         fi
     fi
 done
@@ -118,25 +131,41 @@ if ! check_binary "$CLI_PATH" "Frida CLI"; then
     fi
 fi
 
-# Clean up existing instance if port is already bound
-if netstat -tuln 2>/dev/null | grep -q ":$FRIDA_PORT " || ss -tuln 2>/dev/null | grep -q ":$FRIDA_PORT "; then
-    log_info "Port $FRIDA_PORT is active. Checking for existing frida instances..."
-    EXISTING_PID=$(pgrep -f "$FRIDA_SERVER_NAME")
+# Clean up existing instance if port is already bound or process is running
+EXISTING_PID=$(pidof "$FRIDA_SERVER_NAME" 2>/dev/null || pgrep -x "$FRIDA_SERVER_NAME" 2>/dev/null)
+if [ -n "$EXISTING_PID" ] || ss -tuln 2>/dev/null | grep -qE ":$FRIDA_PORT([^0-9]|$)" || netstat -tuln 2>/dev/null | grep -qE ":$FRIDA_PORT([^0-9]|$)"; then
+    log_info "Port $FRIDA_PORT or $FRIDA_SERVER_NAME is active. Cleaning up existing instance..."
     if [ -n "$EXISTING_PID" ]; then
         log_info "Terminating previous instance (PID: $EXISTING_PID)..."
-        kill -9 $EXISTING_PID
+        kill -9 $EXISTING_PID 2>/dev/null || true
         sleep 1
     fi
 fi
 
-log_info "Launching $FRIDA_SERVER_NAME on port $FRIDA_PORT..."
+# Detect optional stability flags supported by this frida-server build:
+# -P (--disable-preload): prevents Android 16+ SIGKILL during libandroid_runtime/codec2 preload
+# -C (--ignore-crashes): prevents spawning orphan 'logcat -b crash -B' child processes
+HELP_OUT=$("$FRIDA_PATH" --help 2>&1 || true)
+EXTRA_FLAGS=""
+echo "$HELP_OUT" | grep -q -- "--disable-preload" && EXTRA_FLAGS="$EXTRA_FLAGS -P"
+echo "$HELP_OUT" | grep -q -- "--ignore-crashes" && EXTRA_FLAGS="$EXTRA_FLAGS -C"
+echo "$HELP_OUT" | grep -q -- "--origin" && EXTRA_FLAGS="$EXTRA_FLAGS --origin=https://google.com"
 
-setsid nohup "$FRIDA_PATH" -l 127.0.0.1:"$FRIDA_PORT" > /dev/null 2>&1 &
+log_info "Launching $FRIDA_SERVER_NAME on port $FRIDA_PORT (flags:$EXTRA_FLAGS)..."
+
+setsid nohup "$FRIDA_PATH" $EXTRA_FLAGS -l 127.0.0.1:"$FRIDA_PORT" >> "$LOG_FILE" 2>&1 &
 
 sleep 3
-FINAL_PID=$(pgrep -f "$FRIDA_SERVER_NAME")
-if [ -n "$FINAL_PID" ]; then
-    log_info "Frida server running cleanly (PID $FINAL_PID)"
+FINAL_PID=$(pidof "$FRIDA_SERVER_NAME" 2>/dev/null || pgrep -x "$FRIDA_SERVER_NAME" 2>/dev/null)
+PORT_BOUND=0
+if ss -tuln 2>/dev/null | grep -qE ":$FRIDA_PORT([^0-9]|$)" || netstat -tuln 2>/dev/null | grep -qE ":$FRIDA_PORT([^0-9]|$)"; then
+    PORT_BOUND=1
+fi
+
+if [ -n "$FINAL_PID" ] && [ "$PORT_BOUND" -eq 1 ]; then
+    log_info "Frida server running cleanly (PID $FINAL_PID, port $FRIDA_PORT LISTEN)"
+elif [ -n "$FINAL_PID" ]; then
+    log_info "Frida server running (PID $FINAL_PID), port $FRIDA_PORT check pending"
 else
-    log_error "Frida server start check warning. Will be auto-spawned on demand by ReShift app."
+    log_error "Frida server exited prematurely after launch. Will be auto-spawned on demand by ReShift app."
 fi

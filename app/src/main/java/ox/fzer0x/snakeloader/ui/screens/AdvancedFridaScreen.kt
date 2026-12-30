@@ -97,7 +97,7 @@ fun AdvancedFridaScreen(
 
     fun loadAssetScript(filename: String): String {
         return try {
-            context.assets.open(filename).bufferedReader().use { it.readText() }
+            ox.fzer0x.snakeloader.utils.AssetScriptResolver.readScript(context, filename)
         } catch (e: Exception) {
             ""
         }
@@ -105,9 +105,9 @@ fun AdvancedFridaScreen(
 
     val assetScripts = remember {
         try {
-            context.assets.list("")?.filter { it.endsWith(".js") }?.map {
-                Pair(it, it.removeSuffix(".js").replace("_", " ").split(" ").joinToString(" ") { it.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() } })
-            } ?: emptyList()
+            ox.fzer0x.snakeloader.utils.AssetScriptResolver.listBundledScriptNames(context).map {
+                Pair(it, it.removeSuffix(".js").replace("_", " ").split(" ").joinToString(" ") { part -> part.replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase() else c.toString() } })
+            }
         } catch (e: Exception) {
             emptyList()
         }

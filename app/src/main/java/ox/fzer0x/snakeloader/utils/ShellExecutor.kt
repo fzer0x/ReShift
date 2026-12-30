@@ -13,7 +13,7 @@ object ShellExecutor {
         Shell.enableVerboseLogging = false
         Shell.setDefaultBuilder(
             Shell.Builder.create()
-                .setFlags(Shell.FLAG_REDIRECT_STDERR)
+                .setFlags(Shell.FLAG_REDIRECT_STDERR or Shell.FLAG_MOUNT_MASTER)
                 .setTimeout(15)
         )
     }
@@ -59,8 +59,10 @@ object ShellExecutor {
 
         if (useRoot) {
             return try {
-                if (Shell.isAppGrantedRoot() != true) {
-                    requestRootAccess()
+                val shell = Shell.getShell()
+                if (!shell.isRoot) {
+                    Log.w(TAG, "libsu shell is not root; falling back to ProcessBuilder su --mount-master")
+                    return executeProcessBuilder(command, useRoot = true)
                 }
                 val shellResult = Shell.cmd(command).exec()
                 CommandResult(
@@ -80,7 +82,7 @@ object ShellExecutor {
     private fun executeProcessBuilder(command: String, useRoot: Boolean): CommandResult {
         return try {
             val process = if (useRoot) {
-                ProcessBuilder("su", "-c", command).start()
+                ProcessBuilder("su", "--mount-master", "-c", command).start()
             } else {
                 ProcessBuilder("sh", "-c", command).start()
             }

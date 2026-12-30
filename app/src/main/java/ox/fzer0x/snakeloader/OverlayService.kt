@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
@@ -91,15 +92,14 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private var fridaOverlayParams = createLayoutParams(50, 800)
     private var trainerOverlayParams = createLayoutParams(50, 200)
     private var agentOverlayParams = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.WRAP_CONTENT,
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else
             WindowManager.LayoutParams.TYPE_PHONE,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
         PixelFormat.TRANSLUCENT
     ).apply {
         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -119,7 +119,11 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
-        startForeground(1, createNotification())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(1, createNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(1, createNotification())
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -209,12 +213,18 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 }
                 val minimized by minimizedState
                 
-                val logs = when(type) {
-                    TYPE_SCRIPT -> LogManager.logs
-                    TYPE_LOGCAT -> LogManager.logcatEntries.filter { it.isScriptRelated }
-                    TYPE_FRIDA -> LogManager.fridaLogs
-                    else -> emptyList()
-                }.toList()
+                val scriptLogs by LogManager.logsFlow.collectAsState()
+                val logcatLogs by LogManager.logcatEntriesFlow.collectAsState()
+                val fridaLogs by LogManager.fridaLogsFlow.collectAsState()
+
+                val logs = remember(type, scriptLogs, logcatLogs, fridaLogs) {
+                    when (type) {
+                        TYPE_SCRIPT -> scriptLogs
+                        TYPE_LOGCAT -> logcatLogs.filter { it.isScriptRelated }
+                        TYPE_FRIDA -> fridaLogs
+                        else -> emptyList()
+                    }
+                }
 
                 val listState = rememberLazyListState()
                 val density = LocalDensity.current
@@ -459,16 +469,14 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                     if (agentState == AutonomousAgentState.WAITING_USER_EVALUATION) {
                         // Make window touchable and focusable so buttons and text field work over target app
                         agentOverlayParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         try {
                             windowManager.updateViewLayout(this@apply, agentOverlayParams)
                         } catch (e: Exception) {}
                     } else {
                         // Non-blocking mode when just monitoring/loading
                         agentOverlayParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         try {
                             windowManager.updateViewLayout(this@apply, agentOverlayParams)
                         } catch (e: Exception) {}
@@ -586,8 +594,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                                         onClick = {
                                             showRefinementInput = true
                                             agentOverlayParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                                                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                                                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                                             try {
                                                 windowManager.updateViewLayout(agentComposeView, agentOverlayParams)
                                             } catch (e: Exception) {}
@@ -622,8 +629,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                                                 showRefinementInput = false
                                                 refinedPromptInput = ""
                                                 agentOverlayParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                                                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                                                 try {
                                                     windowManager.updateViewLayout(agentComposeView, agentOverlayParams)
                                                 } catch (e: Exception) {}
@@ -804,12 +810,25 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-        scriptComposeView?.let { try { windowManager.removeView(it) } catch(e: Exception) {} }
-        logcatComposeView?.let { try { windowManager.removeView(it) } catch(e: Exception) {} }
-        fridaComposeView?.let { try { windowManager.removeView(it) } catch(e: Exception) {} }
+        scriptComposeView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        logcatComposeView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        fridaComposeView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        agentComposeView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        trainerComposeView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        scriptComposeView = null
+        logcatComposeView = null
+        fridaComposeView = null
+        agentComposeView = null
+        trainerComposeView = null
         LogcatReader.stop()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

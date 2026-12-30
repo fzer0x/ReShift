@@ -26,7 +26,7 @@ class ReShiftApp : Application() {
         }
 
         SpooferNotificationHelper.cancelAllNotifications(this)
-        
+
         Log.i(TAG, "ReShift application initialized")
     }
 }

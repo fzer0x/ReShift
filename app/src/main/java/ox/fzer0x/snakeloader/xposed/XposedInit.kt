@@ -1,7 +1,6 @@
 package ox.fzer0x.snakeloader.xposed
 
 import android.app.Application
-import android.net.Uri
 import com.google.gson.Gson
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XSharedPreferences
@@ -25,19 +24,7 @@ class XposedInit : IXposedHookLoadPackage {
         val packageName = lpparam.packageName ?: return
         val processName = lpparam.processName ?: ""
 
-        // CRITICAL: Skip system framework, system server, zygote, system ui, telephony, webview, and self process!
-        // Hooking system processes causes Zygote/Zygisk boot crashes due to ART offset & framework dependency mismatches.
-        if (packageName == "android" ||
-            packageName == "com.android.systemui" ||
-            packageName == "ox.fzer0x.snakeloader" ||
-            packageName == "com.android.phone" ||
-            packageName == "com.android.providers.settings" ||
-            packageName == "com.google.android.webview" ||
-            packageName == "com.android.webview" ||
-            processName == "system_server" ||
-            processName.contains("zygote") ||
-            processName.contains("system")
-        ) {
+        if (shouldSkipTarget(packageName, processName)) {
             return
         }
 
@@ -55,7 +42,29 @@ class XposedInit : IXposedHookLoadPackage {
     companion object {
         private val gson = Gson()
         private const val ROOT_CONFIG_PATH = "/data/adb/reshift/spoofer_config.json"
-        private const val FALLBACK_CONFIG_PATH = "/data/data/ox.fzer0x.snakeloader/files/spoofer_config.json"
+
+        private val EXCLUDED_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "ox.fzer0x.snakeloader",
+            "com.android.phone",
+            "com.android.providers.settings",
+            "com.google.android.webview",
+            "com.android.webview"
+        )
+
+        /**
+         * Shared exclusion guard for both legacy Xposed (API 82) and libxposed (API 102) entry points.
+         * Skipping system framework, zygote, webview, and self prevents ART offset & boot crashes.
+         */
+        fun shouldSkipTarget(packageName: String?, processName: String? = null): Boolean {
+            if (packageName.isNullOrBlank()) return true
+            if (packageName in EXCLUDED_PACKAGES) return true
+            val proc = processName ?: ""
+            return proc == "system_server" ||
+                proc.contains("zygote", ignoreCase = true) ||
+                proc.contains("system", ignoreCase = true)
+        }
 
         fun sendActivationBroadcast(packageName: String, profile: DeviceProfile) {
             try {
@@ -132,76 +141,23 @@ class XposedInit : IXposedHookLoadPackage {
                 XposedBridge.log("[ReShift Vector Spoofer] XSharedPreferences error: ${t.message}")
             }
 
-            // 3. Try direct file reads (for Root / SELinux permissive file IPC)
-            val pathsToTry = listOf(
-                ROOT_CONFIG_PATH,
-                "/data/local/tmp/reshift_spoofer.json",
-                "/data/local/tmp/spoofer_config.json",
-                FALLBACK_CONFIG_PATH
-            )
-
-            for (path in pathsToTry) {
-                try {
-                    val file = File(path)
-                    if (file.exists()) {
-                        val json = file.readText()
-                        if (json.isNotEmpty()) {
-                            val config = gson.fromJson(json, SpooferConfigData::class.java)
-                            if (config != null) {
-                                if (!config.isEngineEnabled) return null
-                                val profile = getProfileFromConfig(config, packageName)
-                                if (profile != null) return profile
-                            }
+            // 3. Try root config path (for Root / SELinux permissive file IPC without /data/local/tmp artifacts)
+            try {
+                val file = File(ROOT_CONFIG_PATH)
+                if (file.exists() && file.canRead()) {
+                    val json = file.readText()
+                    if (json.isNotEmpty()) {
+                        val config = gson.fromJson(json, SpooferConfigData::class.java)
+                        if (config != null) {
+                            if (!config.isEngineEnabled) return null
+                            val profile = getProfileFromConfig(config, packageName)
+                            if (profile != null) return profile
                         }
                     }
-                } catch (t: Throwable) {
-                    XposedBridge.log("[ReShift Vector Spoofer] Error reading $path: ${t.message}")
                 }
+            } catch (t: Throwable) {
+                XposedBridge.log("[ReShift Vector Spoofer] Error reading $ROOT_CONFIG_PATH: ${t.message}")
             }
-
-            // 4. Fallback: Query ContentProvider if currentApplication context is initialized
-            try {
-                val app = XposedHelpers.callStaticMethod(
-                    XposedHelpers.findClass("android.app.ActivityThread", null),
-                    "currentApplication"
-                ) as? Application
-
-                if (app != null) {
-                    val cursor = app.contentResolver.query(
-                        Uri.parse("content://ox.fzer0x.snakeloader.spoofer.provider/profile"),
-                        null,
-                        null,
-                        arrayOf(packageName),
-                        null
-                    )
-                    cursor?.use {
-                        if (it.moveToFirst()) {
-                            val jsonIndex = it.getColumnIndex("profile_json")
-                            if (jsonIndex >= 0) {
-                                val jsonStr = it.getString(jsonIndex)
-                                if (!jsonStr.isNullOrEmpty()) {
-                                    val profile = gson.fromJson(jsonStr, DeviceProfile::class.java)
-                                    if (profile != null) return profile
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (_: Throwable) { }
-
-            // 5. SELinux-proof SystemProperties Fallback
-            try {
-                val sysPropClass = XposedHelpers.findClass("android.os.SystemProperties", null)
-                val enabled = XposedHelpers.callStaticMethod(sysPropClass, "get", "persist.reshift.spoofer_active", "0") as? String
-                if (enabled == "1") {
-                    val globalId = XposedHelpers.callStaticMethod(sysPropClass, "get", "persist.reshift.global_profile_id", "") as? String
-                    if (!globalId.isNullOrEmpty()) {
-                        val matchedPreset = DeviceSpooferPresets.ALL_PRESETS.firstOrNull { it.profileId == globalId }
-                        if (matchedPreset != null) return matchedPreset
-                    }
-                    return DeviceSpooferPresets.PIXEL_8_PRO
-                }
-            } catch (_: Throwable) { }
 
             return null
         }

@@ -42,6 +42,7 @@ fun AppDetailsScreen(
     val assignedScripts by viewModel.assignedScripts
     val allScripts by viewModel.allScripts
     val scriptRunning by fridaManager.isScriptRunning.collectAsState()
+    val isBeginnerMode by fridaManager.settings.beginnerModeFlow.collectAsState()
     var showAddDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -77,17 +78,17 @@ fun AppDetailsScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
+            ExtendedFloatingActionButton(
                 onClick = {
                     if (scriptRunning) {
                         scope.launch { fridaManager.stopScript() }
                     } else launchApp()
                 },
+                icon = { Icon(if (scriptRunning) Icons.Default.Stop else Icons.Default.PlayArrow, contentDescription = null) },
+                text = { Text(if (scriptRunning) "Stop Script" else "Launch App", fontWeight = FontWeight.Bold) },
                 containerColor = if (scriptRunning) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
                 contentColor = if (scriptRunning) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer
-            ) {
-                Icon(if (scriptRunning) Icons.Default.Stop else Icons.Default.PlayArrow, null)
-            }
+            )
         }
     ) { padding ->
         LazyColumn(
@@ -152,7 +153,8 @@ fun AppDetailsScreen(
                     useNoPause = viewModel.useNoPause.value,
                     onNoPauseChange = { viewModel.toggleNoPause(it) },
                     useDebugLog = viewModel.useDebugLog.value,
-                    onDebugLogChange = { viewModel.toggleDebugLog(it) }
+                    onDebugLogChange = { viewModel.toggleDebugLog(it) },
+                    isBeginnerMode = isBeginnerMode
                 )
             }
 

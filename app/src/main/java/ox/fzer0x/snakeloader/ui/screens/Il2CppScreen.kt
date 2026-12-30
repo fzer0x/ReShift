@@ -48,9 +48,23 @@ import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.delay
 import ox.fzer0x.snakeloader.AppInfo
 import ox.fzer0x.snakeloader.ai.AgentExecutionMode
+import ox.fzer0x.snakeloader.ai.AgentTool
 import ox.fzer0x.snakeloader.ai.AiGoalPreset
+import ox.fzer0x.snakeloader.ai.LlmPowerProfile
+import ox.fzer0x.snakeloader.ai.ReShiftRecipe
+import ox.fzer0x.snakeloader.data.DiffChangeKind
+import ox.fzer0x.snakeloader.data.DiffEntryFilter
+import ox.fzer0x.snakeloader.data.Il2CppDiffReport
+import ox.fzer0x.snakeloader.data.Il2CppSnapshotMeta
+import ox.fzer0x.snakeloader.data.ScriptAuditSeverity
+import ox.fzer0x.snakeloader.data.ScriptAuditVerdict
+import ox.fzer0x.snakeloader.ui.components.GuidedWorkflowStepper
+import ox.fzer0x.snakeloader.ui.components.HelpInfoButton
+import ox.fzer0x.snakeloader.ui.components.LlmPowerManagementDialog
+import ox.fzer0x.snakeloader.ui.components.ReShiftHelpTopics
 import ox.fzer0x.snakeloader.ui.components.ReShiftTopAppBar
 import ox.fzer0x.snakeloader.ui.components.findActivity
+import ox.fzer0x.snakeloader.ui.theme.SuccessGreen
 import ox.fzer0x.snakeloader.ui.viewmodels.AutonomousAgentState
 import ox.fzer0x.snakeloader.ui.viewmodels.DumperEngine
 import ox.fzer0x.snakeloader.ui.viewmodels.Il2CppClassData
@@ -83,10 +97,14 @@ fun Il2CppScreen(
     val errorMessage = viewModel.errorMessage.value
     val generatedCodeDialog = viewModel.generatedCodeDialog.value
     val injectionDelaySeconds = viewModel.injectionDelaySeconds.value
+    val detectedEngineHint = viewModel.detectedEngineHint.value
+    val isBeginnerMode by viewModel.beginnerModeFlow.collectAsState()
 
     var showExportMenu by remember { mutableStateOf(false) }
     var showAiDialog by remember { mutableStateOf(false) }
     var showGlobalAiDialog by remember { mutableStateOf(false) }
+    var showSnapshotDiffDialog by remember { mutableStateOf(false) }
+    var pendingAiPrompt by remember { mutableStateOf("") }
     var activeAiTarget by remember { mutableStateOf<Pair<Il2CppClassData, Il2CppMethodData>?>(null) }
 
     LaunchedEffect(Unit) {
@@ -96,7 +114,11 @@ fun Il2CppScreen(
     Scaffold(
         topBar = {
             ReShiftTopAppBar(
-                title = if (dumperEngine == DumperEngine.UE4) "UE4 / UE5 Inspector" else "IL2CPP Inspector",
+                title = when {
+                    isBeginnerMode -> "Game Dumper & AI"
+                    dumperEngine == DumperEngine.UE4 -> "UE4 / UE5 Inspector"
+                    else -> "IL2CPP Inspector"
+                },
                 subtitle = if (selectedApp != null) "${selectedApp.label} (${selectedApp.packageName})" else "No app selected",
                 onBack = onBack,
                 actions = {
@@ -107,6 +129,17 @@ fun Il2CppScreen(
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
+                    IconButton(onClick = {
+                        viewModel.loadSnapshots(context)
+                        viewModel.loadAvailableModules()
+                        showSnapshotDiffDialog = true
+                    }) {
+                        Icon(
+                            Icons.Default.Difference,
+                            contentDescription = "Snapshot Diff",
+                            tint = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
                     IconButton(onClick = { viewModel.loadSavedDump(context) }) {
                         Icon(
                             Icons.Default.FolderOpen,
@@ -114,8 +147,10 @@ fun Il2CppScreen(
                             tint = MaterialTheme.colorScheme.secondary
                         )
                     }
-                    IconButton(onClick = { showExportMenu = true }) {
-                        Icon(Icons.Default.IosShare, contentDescription = "Export")
+                    if (!isBeginnerMode) {
+                        IconButton(onClick = { showExportMenu = true }) {
+                            Icon(Icons.Default.IosShare, contentDescription = "Export")
+                        }
                     }
                     DropdownMenu(
                         expanded = showExportMenu,
@@ -177,6 +212,19 @@ fun Il2CppScreen(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (isBeginnerMode) {
+                item {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    GuidedWorkflowStepper(
+                        steps = listOf(
+                            "Select App" to (selectedApp != null),
+                            "Run Dump" to (viewModel.classes.value.isNotEmpty() || totalMatches > 0),
+                            "Search / AI" to (searchText.isNotBlank() || showGlobalAiDialog)
+                        )
+                    )
+                }
+            }
+
             // DASHBOARD OVERVIEW METRICS BANNER
             item {
                 Spacer(modifier = Modifier.height(2.dp))
@@ -302,6 +350,34 @@ fun Il2CppScreen(
 
                         // SECTION 1.5: TARGET GAME ENGINE SELECTOR (IL2CPP vs UE4)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        var showAdvancedDumpOptions by remember(isBeginnerMode) { mutableStateOf(!isBeginnerMode) }
+
+                        if (isBeginnerMode) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showAdvancedDumpOptions = !showAdvancedDumpOptions }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Advanced Dump Options (${dumperEngine.displayName} · ${injectionDelaySeconds}s delay)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Icon(
+                                    imageVector = if (showAdvancedDumpOptions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        if (showAdvancedDumpOptions) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -403,6 +479,8 @@ fun Il2CppScreen(
                                     Icon(Icons.Default.Timer, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Frida Injection Delay", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    HelpInfoButton(topic = ReShiftHelpTopics.InjectionDelay)
                                 }
                                 Surface(
                                     color = MaterialTheme.colorScheme.primaryContainer,
@@ -442,6 +520,7 @@ fun Il2CppScreen(
                                 }
                             }
                         }
+                        }
 
                         HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
@@ -474,6 +553,47 @@ fun Il2CppScreen(
                                     Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(20.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text("Launch & Inspect", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                }
+                                if (detectedEngineHint != null) {
+                                    Surface(
+                                        color = if (detectedEngineHint.startsWith("Auto-detected")) {
+                                            SuccessGreen.copy(alpha = 0.14f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (detectedEngineHint.startsWith("Auto-detected")) Icons.Default.CheckCircle else Icons.Default.Info,
+                                                contentDescription = null,
+                                                tint = if (detectedEngineHint.startsWith("Auto-detected")) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Text(
+                                                text = detectedEngineHint,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                                if (isBeginnerMode) {
+                                    FilledTonalButton(
+                                        onClick = { showGlobalAiDialog = true },
+                                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Open AI Reverse Engineering Agent", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
                                 }
                             }
 
@@ -572,17 +692,36 @@ fun Il2CppScreen(
                         singleLine = true
                     )
 
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        items(Il2CppFilter.entries) { filter ->
-                            FilterChip(
-                                selected = selectedFilter == filter,
-                                onClick = { viewModel.setFilter(filter) },
-                                label = { Text(filter.displayName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                                shape = RoundedCornerShape(10.dp)
-                            )
+                    if (isBeginnerMode) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(listOf("Money", "Coins", "Health", "Damage", "Speed", "Ammo", "VIP")) { preset ->
+                                AssistChip(
+                                    onClick = { viewModel.setSearchText(preset) },
+                                    label = { Text(preset, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(13.dp))
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (!isBeginnerMode) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(Il2CppFilter.entries) { filter ->
+                                FilterChip(
+                                    selected = selectedFilter == filter,
+                                    onClick = { viewModel.setFilter(filter) },
+                                    label = { Text(filter.displayName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                            }
                         }
                     }
 
@@ -722,7 +861,7 @@ fun Il2CppScreen(
         AppPickerDialog(
             apps = allApps,
             onDismiss = { viewModel.closeAppPicker() },
-            onSelect = { app -> viewModel.selectApp(app) }
+            onSelect = { app -> viewModel.selectApp(app, context) }
         )
     }
 
@@ -932,6 +1071,25 @@ fun Il2CppScreen(
                     } else {
                         Button(
                             onClick = {
+                                val saved = viewModel.saveGeneratedScriptAsJs(
+                                    context = context,
+                                    scriptCode = viewModel.aiGeneratedScript.value!!,
+                                    customName = "${klass.name}.${method.name} AI Hook"
+                                )
+                                if (saved != null) {
+                                    aiStatusText = "Saved to Modules tab & assigned!"
+                                    Toast.makeText(context, "Saved '${klass.name}.${method.name} AI Hook' to Modules tab!", Toast.LENGTH_LONG).show()
+                                } else {
+                                    Toast.makeText(context, "Failed to save to Modules", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Extension, null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save Module")
+                        }
+                        Button(
+                            onClick = {
                                 viewModel.deployAndTestAiScript(
                                     context = context,
                                     klass = klass,
@@ -958,9 +1116,31 @@ fun Il2CppScreen(
         )
     }
 
+    if (showSnapshotDiffDialog) {
+        SeniorSnapshotDiffDialog(
+            viewModel = viewModel,
+            onDismiss = { showSnapshotDiffDialog = false },
+            onResolveBrokenWithAi = { audit, singleFinding ->
+                pendingAiPrompt = if (singleFinding != null) {
+                    "OFFSET_RESOLUTION [${audit.scriptName}]: ${singleFinding.symbolName} (L${singleFinding.lineNumber}, old=${singleFinding.oldHex ?: "n/a"})"
+                } else {
+                    "OFFSET_RESOLUTION [${audit.scriptName}]: Auto-resolve ${audit.brokenCount} broken native offset(s)"
+                }
+                showGlobalAiDialog = true
+                if (!viewModel.isAutonomousRunning.value) {
+                    viewModel.startAuditOffsetResolution(
+                        context = context,
+                        audit = audit,
+                        onlyFinding = singleFinding
+                    )
+                }
+            }
+        )
+    }
+
     // GLOBAL APP-LEVEL GEMINI AUTONOMOUS AI AGENT DIALOG
     if (showGlobalAiDialog) {
-        var globalInstruction by remember { mutableStateOf("") }
+        var globalInstruction by remember(pendingAiPrompt) { mutableStateOf(pendingAiPrompt) }
         val currentProvider = viewModel.selectedAiProvider.value
 
         val agentState = viewModel.autonomousState.value
@@ -970,7 +1150,12 @@ fun Il2CppScreen(
         val maxIterations = viewModel.agentMaxIterations.value
         val cloudValEnabled = viewModel.autonomousCloudValidationEnabled.value
 
+        var showPowerManagementDialog by remember { mutableStateOf(false) }
+        val powerConfig by viewModel.llmPowerConfigFlow.collectAsState()
         var telemetry by remember { mutableStateOf(viewModel.getTelemetryInfo(context)) }
+        LaunchedEffect(powerConfig) {
+            telemetry = viewModel.getTelemetryInfo(context)
+        }
         LaunchedEffect(Unit) {
             while (true) {
                 telemetry = viewModel.getTelemetryInfo(context)
@@ -978,11 +1163,41 @@ fun Il2CppScreen(
             }
         }
 
+        if (showPowerManagementDialog) {
+            LlmPowerManagementDialog(
+                currentConfig = powerConfig,
+                useGbnfGrammar = telemetry.useGbnfGrammar,
+                engineInfo = telemetry.engineInfo,
+                isModelLoadedInRam = telemetry.isModelLoadedInRam,
+                probeHardware = { viewModel.probeDeviceHardware(context) },
+                getRecommendation = { profile -> viewModel.getAutoConfigRecommendation(context, profile) },
+                onConfigChange = { updated ->
+                    viewModel.updateLlmPowerConfig(updated)
+                    telemetry = viewModel.getTelemetryInfo(context)
+                },
+                onApplyProfile = { profile ->
+                    val rec = viewModel.applyPowerProfile(context, profile)
+                    telemetry = viewModel.getTelemetryInfo(context)
+                    rec
+                },
+                onToggleGbnf = { enabled ->
+                    viewModel.setUseGbnfGrammar(enabled)
+                    telemetry = viewModel.getTelemetryInfo(context)
+                },
+                onUnloadModel = {
+                    val unloaded = viewModel.unloadOnDeviceModel()
+                    telemetry = viewModel.getTelemetryInfo(context)
+                    unloaded
+                },
+                onDismiss = { showPowerManagementDialog = false }
+            )
+        }
+
         val consoleScrollState = rememberScrollState()
 
-        LaunchedEffect(agentLogs.size) {
+        LaunchedEffect(agentLogs.size, agentLogs.lastOrNull()?.message) {
             if (agentLogs.isNotEmpty()) {
-                consoleScrollState.animateScrollTo(consoleScrollState.maxValue)
+                consoleScrollState.scrollTo(consoleScrollState.maxValue)
             }
         }
 
@@ -1023,6 +1238,13 @@ fun Il2CppScreen(
                             }
                         },
                         actions = {
+                            IconButton(onClick = { showPowerManagementDialog = true }) {
+                                Icon(
+                                    Icons.Default.Tune,
+                                    contentDescription = "AI Power Management",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             if (isAgentRunning) {
                                 IconButton(onClick = { viewModel.abortAutonomousAgent() }) {
                                     Icon(Icons.Default.Stop, contentDescription = "Abort Agent", tint = MaterialTheme.colorScheme.error)
@@ -1212,17 +1434,19 @@ fun Il2CppScreen(
                                 ) {
                                     Icon(Icons.Default.Speed, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Telemetry & Hardware", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    Text("Telemetry & Power Engine", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                                 Surface(
                                     color = MaterialTheme.colorScheme.primaryContainer,
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Text(
-                                        text = if (telemetry.useVulkanGpu) "Vulkan GPU" else "CPU NEON",
+                                        text = "${telemetry.powerProfileLabel} • ${telemetry.activeBackend}",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
@@ -1235,8 +1459,9 @@ fun Il2CppScreen(
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
                                     Column(modifier = Modifier.padding(8.dp)) {
-                                        Text("Free RAM", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline)
-                                        Text("${telemetry.freeRamMb} / ${telemetry.totalRamMb} MB", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Text("Free RAM / Context", fontSize = 9.sp, color = MaterialTheme.colorScheme.outline)
+                                        Text("${telemetry.freeRamMb}/${telemetry.totalRamMb} MB", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("n_ctx ${telemetry.contextWindowTokens} • ${telemetry.kvCacheLabel}", fontSize = 9.sp, color = MaterialTheme.colorScheme.primary)
                                     }
                                 }
                                 Surface(
@@ -1245,8 +1470,9 @@ fun Il2CppScreen(
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
                                     Column(modifier = Modifier.padding(8.dp)) {
-                                        Text("Inference Latency", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline)
-                                        Text(if (telemetry.lastInferenceTimeMs > 0) "${telemetry.lastInferenceTimeMs} ms" else "Idle", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Text("CPU / Thermal", fontSize = 9.sp, color = MaterialTheme.colorScheme.outline)
+                                        Text("${telemetry.decodeThreads}/${telemetry.prefillThreads}T • ${"%.1f".format(telemetry.batteryTempCelsius)}°C", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("${telemetry.batteryLevelPct}%${if (telemetry.isCharging) " ⚡" else ""} • ${telemetry.estimatedThermalImpact}", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -1257,19 +1483,56 @@ fun Il2CppScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                FilterChip(
-                                    selected = !telemetry.useVulkanGpu,
-                                    onClick = { viewModel.setUseVulkanGpu(false) },
-                                    label = { Text("CPU NEON", fontSize = 11.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Memory, null, modifier = Modifier.size(14.dp)) },
+                                Button(
+                                    onClick = { showPowerManagementDialog = true },
+                                    modifier = Modifier.weight(1.3f).height(34.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                ) {
+                                    Icon(Icons.Default.Tune, null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Power & Hardware", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val rec = viewModel.applyPowerProfile(context, LlmPowerProfile.AUTO_RECOMMENDED)
+                                        telemetry = viewModel.getTelemetryInfo(context)
+                                        Toast.makeText(
+                                            context,
+                                            "Auto-Config: ${rec.config.decodeThreads}/${rec.config.prefillThreads}T, n_ctx=${rec.config.contextSize}, ${rec.config.kvCacheType.label}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Icon(Icons.Default.AutoFixHigh, null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Auto-Config", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${telemetry.engineInfo}${if (telemetry.lastInferenceTimeMs > 0) " • ${telemetry.lastInferenceTimeMs}ms" else ""}",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = telemetry.useVulkanGpu,
-                                    onClick = { viewModel.setUseVulkanGpu(true) },
-                                    label = { Text("Vulkan GPU", fontSize = 11.sp) },
-                                    leadingIcon = { Icon(Icons.Default.ElectricBolt, null, modifier = Modifier.size(14.dp)) },
-                                    modifier = Modifier.weight(1f)
+                                    selected = telemetry.useGbnfGrammar,
+                                    onClick = {
+                                        viewModel.setUseGbnfGrammar(!telemetry.useGbnfGrammar)
+                                        telemetry = viewModel.getTelemetryInfo(context)
+                                    },
+                                    label = { Text(if (telemetry.useGbnfGrammar) "GBNF: ON" else "GBNF: OFF", fontSize = 10.sp) }
                                 )
                             }
                         }
@@ -1522,7 +1785,8 @@ fun Il2CppScreen(
                             ) {
                                 val steps = listOf(
                                     "Build Prompt" to (agentState != AutonomousAgentState.IDLE),
-                                    "Inference" to (agentState != AutonomousAgentState.IDLE && agentState != AutonomousAgentState.GENERATING_INITIAL),
+                                    "RE Tools" to (agentState == AutonomousAgentState.EXECUTING_TOOLS || viewModel.agentToolExecutions.value.isNotEmpty()),
+                                    "Inference" to (agentState != AutonomousAgentState.IDLE && agentState != AutonomousAgentState.GENERATING_INITIAL && agentState != AutonomousAgentState.EXECUTING_TOOLS),
                                     "Pre-Audit" to (agentState == AutonomousAgentState.PRE_VALIDATING || agentState == AutonomousAgentState.INJECTING || agentState == AutonomousAgentState.TESTING_AND_MONITORING || agentState == AutonomousAgentState.SUCCESS_VALIDATED),
                                     "Inject" to (agentState == AutonomousAgentState.INJECTING || agentState == AutonomousAgentState.TESTING_AND_MONITORING || agentState == AutonomousAgentState.SUCCESS_VALIDATED),
                                     "Dual-Stream Monitor" to (agentState == AutonomousAgentState.TESTING_AND_MONITORING || agentState == AutonomousAgentState.SUCCESS_VALIDATED),
@@ -1610,22 +1874,34 @@ fun Il2CppScreen(
                         )
                     }
 
-                    // LIVE GENERATOR PREVIEW USING SCROLLABLE CODE PREVIEW
-                    if (viewModel.isGeneratingAiScript.value || (isAgentRunning && !viewModel.aiGeneratedScript.value.isNullOrBlank())) {
+                    // LIVE GENERATOR PREVIEW (ONLY DURING ACTIVE TOKEN GENERATION TO AVOID DUPLICATE TERMINALS)
+                    val isLiveStreamingTokens = viewModel.isGeneratingAiScript.value ||
+                        (isAgentRunning && (agentState == AutonomousAgentState.GENERATING_INITIAL || agentState == AutonomousAgentState.CORRECTING_SCRIPT))
+                    if (isLiveStreamingTokens) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("Live Token Generator Stream:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                             ScrollableCodePreview(
                                 code = viewModel.aiGeneratedScript.value ?: "// Generating...",
-                                maxHeight = 160.dp
+                                maxHeight = 160.dp,
+                                autoScrollToBottom = true
                             )
                         }
                     }
 
-                    // MULTI-TAB AGENT INSPECTION SUITE: TERMINAL / FRIDA CONSOLE / SQL DB AST
+                    // MULTI-TAB AGENT INSPECTION SUITE: TERMINAL / FRIDA CONSOLE / SQL DB AST / DIFF / RE TOOLS / .RSHIFT RECIPES
                     var agentTabSelection by remember { mutableIntStateOf(0) }
+                    val toolExecutions = viewModel.agentToolExecutions.value
+                    val savedRecipes = viewModel.savedRecipes.value
+                    LaunchedEffect(agentTabSelection) {
+                        if (agentTabSelection == 5) {
+                            viewModel.loadSavedRecipes(context)
+                        }
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TabRow(
+                        ScrollableTabRow(
                             selectedTabIndex = agentTabSelection,
+                            edgePadding = 4.dp,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Tab(
@@ -1651,6 +1927,18 @@ fun Il2CppScreen(
                                 onClick = { agentTabSelection = 3 },
                                 text = { Text("Script Diff", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
                                 icon = { Icon(Icons.Default.Difference, null, modifier = Modifier.size(14.dp)) }
+                            )
+                            Tab(
+                                selected = agentTabSelection == 4,
+                                onClick = { agentTabSelection = 4 },
+                                text = { Text("RE Tools (${toolExecutions.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                icon = { Icon(Icons.Default.Build, null, modifier = Modifier.size(14.dp)) }
+                            )
+                            Tab(
+                                selected = agentTabSelection == 5,
+                                onClick = { agentTabSelection = 5 },
+                                text = { Text(".rshift (${savedRecipes.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                icon = { Icon(Icons.Default.Inventory2, null, modifier = Modifier.size(14.dp)) }
                             )
                         }
 
@@ -1678,6 +1966,7 @@ fun Il2CppScreen(
                                                     agentLogs.forEach { step ->
                                                         val (stepColor, badgeBg) = when (step.stepType) {
                                                             "INIT", "GENERATE", "VALIDATE" -> Pair(Color(0xFF58A6FF), Color(0xFF1F6FEB).copy(alpha = 0.2f))
+                                                            "TOOL" -> Pair(Color(0xFF39C5CF), Color(0xFF1B7C83).copy(alpha = 0.25f))
                                                             "INJECT", "MONITOR" -> Pair(Color(0xFFD29922), Color(0xFF9E6A03).copy(alpha = 0.2f))
                                                             "ERROR" -> Pair(Color(0xFFFF7B72), Color(0xFF8E1519).copy(alpha = 0.3f))
                                                             "FIX" -> Pair(Color(0xFFBC8CFF), Color(0xFF6E40C9).copy(alpha = 0.2f))
@@ -1787,6 +2076,282 @@ fun Il2CppScreen(
                                             }
                                         }
                                     }
+                                    4 -> {
+                                        // TAB 4: RE TOOLS TELEMETRY + POWER-USER MANUAL TOOL RUNNER
+                                        var quickInput by remember { mutableStateOf("") }
+                                        var quickModule by remember { mutableStateOf("libil2cpp.so") }
+                                        Column(
+                                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = quickInput,
+                                                    onValueChange = { quickInput = it },
+                                                    placeholder = { Text("RVA (0x1234), Symbol, or AOB hex...", fontSize = 10.sp, color = Color(0xFF8B949E)) },
+                                                    singleLine = true,
+                                                    textStyle = LocalTextStyle.current.copy(fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = Color(0xFFE6EDF3)),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val rva = quickInput.trim()
+                                                        if (rva.isNotBlank()) {
+                                                            viewModel.executeManualAgentTool(context, AgentTool.DisassembleAt(quickModule, rva, 24))
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("Disasm", fontSize = 10.sp)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val sym = quickInput.trim()
+                                                        if (sym.isNotBlank()) {
+                                                            viewModel.executeManualAgentTool(context, AgentTool.FindXrefs(sym, quickModule))
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("XREFs", fontSize = 10.sp)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val pat = quickInput.trim()
+                                                        if (pat.isNotBlank()) {
+                                                            viewModel.executeManualAgentTool(context, AgentTool.RunAobScan(pat, quickModule))
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("AOB Scan", fontSize = 10.sp)
+                                                }
+                                            }
+
+                                            if (toolExecutions.isEmpty()) {
+                                                Text(
+                                                    text = "# No RE tools executed yet. Tools (DisassembleAt, FindXrefs, RunAobScan, ApplyAndVerifyPatch) run automatically during agent loops or via the quick bar above.",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 11.sp,
+                                                    color = Color(0xFF8B949E)
+                                                )
+                                            } else {
+                                                toolExecutions.reversed().forEach { exec ->
+                                                    val statusColor = if (exec.success) Color(0xFF3FB950) else Color(0xFFF85149)
+                                                    Surface(
+                                                        color = Color(0xFF161B22),
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                                verticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                Text(
+                                                                    text = "${exec.toolName} (${exec.durationMs}ms)",
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    fontSize = 11.sp,
+                                                                    color = Color(0xFF39C5CF)
+                                                                )
+                                                                Text(
+                                                                    text = if (exec.success) "OK" else "FAIL",
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    fontSize = 10.sp,
+                                                                    color = statusColor
+                                                                )
+                                                            }
+                                                            Text(
+                                                                text = exec.argumentsSummary,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                fontSize = 10.sp,
+                                                                color = Color(0xFF8B949E)
+                                                            )
+                                                            Text(
+                                                                text = exec.output.take(900),
+                                                                fontFamily = FontFamily.Monospace,
+                                                                fontSize = 10.sp,
+                                                                lineHeight = 13.sp,
+                                                                color = Color(0xFFE6EDF3)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    5 -> {
+                                        // TAB 5: .RSHIFT RECIPE BUNDLES (SAVE / IMPORT / SHARE / REPLAY)
+                                        var showImportField by remember { mutableStateOf(false) }
+                                        var importJsonText by remember { mutableStateOf("") }
+                                        Column(
+                                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = { viewModel.loadSavedRecipes(context) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(13.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Reload", fontSize = 10.sp)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { showImportField = !showImportField },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                ) {
+                                                    Icon(Icons.Default.FileUpload, null, modifier = Modifier.size(13.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text("Import .rshift", fontSize = 10.sp)
+                                                }
+                                            }
+
+                                            if (showImportField) {
+                                                OutlinedTextField(
+                                                    value = importJsonText,
+                                                    onValueChange = { importJsonText = it },
+                                                    placeholder = { Text("Paste .rshift JSON bundle...", fontSize = 10.sp, color = Color(0xFF8B949E)) },
+                                                    maxLines = 4,
+                                                    textStyle = LocalTextStyle.current.copy(fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color(0xFFE6EDF3)),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                                Button(
+                                                    onClick = {
+                                                        viewModel.importRecipeFromJson(context, importJsonText) { res ->
+                                                            if (res.isSuccess) {
+                                                                Toast.makeText(context, "Imported recipe: ${res.getOrNull()?.name}", Toast.LENGTH_SHORT).show()
+                                                                importJsonText = ""
+                                                                showImportField = false
+                                                            } else {
+                                                                Toast.makeText(context, "Import failed: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                                                            }
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                                ) {
+                                                    Text("Validate & Save Bundle", fontSize = 11.sp)
+                                                }
+                                            }
+
+                                            if (savedRecipes.isEmpty()) {
+                                                Text(
+                                                    text = "# No .rshift recipes saved yet. Validated agent runs are automatically bundled as .rshift recipes (AOB + Patches + Frida Script + Metadata).",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 11.sp,
+                                                    color = Color(0xFF8B949E)
+                                                )
+                                            } else {
+                                                savedRecipes.forEach { recipe ->
+                                                    val integrityOk = recipe.verifyIntegrity()
+                                                    Surface(
+                                                        color = Color(0xFF161B22),
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        border = BorderStroke(1.dp, if (integrityOk) Color(0xFF238636).copy(alpha = 0.5f) else Color(0xFFD29922).copy(alpha = 0.5f)),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                                verticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                Text(
+                                                                    text = recipe.name,
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    fontSize = 11.sp,
+                                                                    color = Color(0xFF79C0FF),
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    modifier = Modifier.weight(1f)
+                                                                )
+                                                                Text(
+                                                                    text = if (integrityOk) "SHA256 OK" else "UNSIGNED",
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontSize = 9.sp,
+                                                                    color = if (integrityOk) Color(0xFF3FB950) else Color(0xFFD29922)
+                                                                )
+                                                            }
+                                                            Text(
+                                                                text = "${recipe.target.packageName} | v${recipe.schemaVersion} | ${recipe.aobSignatures.size} AOBs | ${recipe.patches.size} Patches | ${recipe.toolAuditTrail.size} Tools",
+                                                                fontFamily = FontFamily.Monospace,
+                                                                fontSize = 10.sp,
+                                                                color = Color(0xFF8B949E)
+                                                            )
+                                                            Row(
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                            ) {
+                                                                OutlinedButton(
+                                                                    onClick = {
+                                                                        viewModel.replayRecipe(context, recipe) { report ->
+                                                                            Toast.makeText(
+                                                                                context,
+                                                                                "Replay '${report.recipeName}': AOB=${report.aobResolvedCount}, Patches=${report.patchesAppliedCount}, Script=${report.scriptInjected}",
+                                                                                Toast.LENGTH_LONG
+                                                                            ).show()
+                                                                        }
+                                                                    },
+                                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                                ) {
+                                                                    Text("Replay", fontSize = 10.sp, color = Color(0xFF3FB950))
+                                                                }
+                                                                OutlinedButton(
+                                                                    onClick = {
+                                                                        viewModel.rebaseRecipe(context, recipe) { rebase ->
+                                                                            Toast.makeText(
+                                                                                context,
+                                                                                "Rebased '${recipe.name}': AOB=${rebase.rebasedByAob}, Sym=${rebase.rebasedBySymbol}, Script=${rebase.scriptOffsetsRewritten}, Unresolved=${rebase.unresolvedCount}",
+                                                                                Toast.LENGTH_LONG
+                                                                            ).show()
+                                                                        }
+                                                                    },
+                                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                                ) {
+                                                                    Text("Rebase", fontSize = 10.sp, color = Color(0xFF58A6FF))
+                                                                }
+                                                                OutlinedButton(
+                                                                    onClick = {
+                                                                        if (!viewModel.shareRecipe(context, recipe)) {
+                                                                            Toast.makeText(context, "Share failed", Toast.LENGTH_SHORT).show()
+                                                                        }
+                                                                    },
+                                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                                ) {
+                                                                    Text("Share .rshift", fontSize = 10.sp)
+                                                                }
+                                                                OutlinedButton(
+                                                                    onClick = { viewModel.deleteRecipe(context, recipe.id) },
+                                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                                ) {
+                                                                    Text("Delete", fontSize = 10.sp, color = Color(0xFFF85149))
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1871,7 +2436,7 @@ fun Il2CppScreen(
                                         ) {
                                             Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Attempt #${currentIteration + 1} starten & nachjustieren", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            Text("Retry Attempt #${currentIteration + 1} & Refine", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                 }
@@ -1879,8 +2444,8 @@ fun Il2CppScreen(
                         }
                     }
 
-                    // FINAL / VALIDATED SCRIPT PREVIEW
-                    if (viewModel.aiGeneratedScript.value != null) {
+                    // FINAL / VALIDATED SCRIPT PREVIEW (SHOWN ONLY WHEN NOT ALREADY STREAMING ABOVE)
+                    if (!isLiveStreamingTokens && viewModel.aiGeneratedScript.value != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = if (agentState == AutonomousAgentState.SUCCESS_VALIDATED) "Validated Frida Script:" else "Current Candidate Script:",
@@ -1904,6 +2469,238 @@ fun Il2CppScreen(
                                     viewModel.shareGeneratedScript(context, viewModel.aiGeneratedScript.value!!)
                                 }
                             )
+
+                            var showSaveToModulesDialog by remember { mutableStateOf(false) }
+                            var moduleNameInput by remember(selectedApp, globalInstruction) {
+                                mutableStateOf(
+                                    "${selectedApp?.label ?: "AI"} ${globalInstruction.take(24).trim().ifBlank { "Mod" }}".trim()
+                                )
+                            }
+                            var assignToAppChecked by remember { mutableStateOf(true) }
+
+                            // PROMINENT SAVE TO MODULES TAB BUTTON
+                            Button(
+                                onClick = { showSaveToModulesDialog = true },
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Default.Extension, null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Save Script to Modules Tab", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            if (showSaveToModulesDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showSaveToModulesDialog = false },
+                                    title = { Text("Save AI Script to Modules", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            OutlinedTextField(
+                                                value = moduleNameInput,
+                                                onValueChange = { moduleNameInput = it },
+                                                label = { Text("Module Name") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { assignToAppChecked = !assignToAppChecked }
+                                            ) {
+                                                Checkbox(
+                                                    checked = assignToAppChecked,
+                                                    onCheckedChange = { assignToAppChecked = it }
+                                                )
+                                                Text(
+                                                    text = "Assign to ${selectedApp?.label ?: "target app"} automatically",
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                val code = viewModel.aiGeneratedScript.value.orEmpty()
+                                                val savedPath = viewModel.saveGeneratedScriptAsJs(
+                                                    context = context,
+                                                    scriptCode = code,
+                                                    customName = moduleNameInput,
+                                                    assignToTargetApp = assignToAppChecked
+                                                )
+                                                showSaveToModulesDialog = false
+                                                if (savedPath != null) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Saved '${moduleNameInput.trim()}' to Modules tab!",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                } else {
+                                                    Toast.makeText(context, "Save failed: Empty script", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        ) {
+                                            Text("Save", fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { showSaveToModulesDialog = false }) {
+                                            Text("Cancel")
+                                        }
+                                    }
+                                )
+                            }
+
+                            // .RSHIFT RECIPE BUNDLE CONTROLS (SAVE + SHARE VERSIONED BUNDLE)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        viewModel.saveCurrentAsRecipe(
+                                            context = context,
+                                            goalDescription = globalInstruction
+                                        ) { saved ->
+                                            if (saved != null) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Saved .rshift Recipe '${saved.name}' (${saved.aobSignatures.size} AOBs, ${saved.patches.size} Patches)",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            } else {
+                                                Toast.makeText(context, "Failed to save .rshift recipe", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Default.Inventory2, null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Save .rshift Recipe", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val recipe = viewModel.lastGeneratedRecipe.value
+                                        if (recipe != null) {
+                                            viewModel.shareRecipe(context, recipe)
+                                        } else {
+                                            viewModel.saveCurrentAsRecipe(context, goalDescription = globalInstruction) { created ->
+                                                if (created != null) viewModel.shareRecipe(context, created)
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Default.Share, null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Share .rshift", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
+                    // DETERMINISTIC OFFSET RESOLUTION RESULT CARD (PATCHBACK & RE-AUDIT)
+                    val auditResolution = viewModel.lastAuditResolution.value
+                    if (auditResolution != null && !isAgentRunning) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Offset Resolution (${auditResolution.targetModule})",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "${auditResolution.resolvedCount} resolved • ${auditResolution.verifiedCount} verified • ${auditResolution.unresolvedCount} open",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                auditResolution.entries.take(6).forEach { entry ->
+                                    val badgeColor = when {
+                                        entry.newRva == null -> Color(0xFFF85149)
+                                        entry.binaryVerified -> Color(0xFF3FB950)
+                                        else -> Color(0xFFD29922)
+                                    }
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = "L${entry.line} ${entry.symbol}: ${entry.oldRva} → ${entry.newRva ?: "UNRESOLVED"} [${entry.confidence}]",
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            color = badgeColor
+                                        )
+                                        if (entry.verificationNote.isNotBlank()) {
+                                            Text(
+                                                text = entry.verificationNote,
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                                if (auditResolution.resolvedCount > 0) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                viewModel.applyAuditResolutionResult(
+                                                    context = context,
+                                                    result = auditResolution,
+                                                    overwriteOriginal = false
+                                                ) { msg ->
+                                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                                    showGlobalAiDialog = false
+                                                    showSnapshotDiffDialog = true
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Icon(Icons.Default.AutoFixHigh, null, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text("Save Copy & Re-Audit", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.applyAuditResolutionResult(
+                                                    context = context,
+                                                    result = auditResolution,
+                                                    overwriteOriginal = true
+                                                ) { msg ->
+                                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                                    showGlobalAiDialog = false
+                                                    showSnapshotDiffDialog = true
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("Update Original", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -2508,6 +3305,7 @@ private fun ScrollableCodePreview(
     modifier: Modifier = Modifier,
     maxHeight: Dp = 260.dp,
     showLineNumbers: Boolean = true,
+    autoScrollToBottom: Boolean = false,
     onCopy: (() -> Unit)? = null,
     onSave: (() -> Unit)? = null,
     onShare: (() -> Unit)? = null
@@ -2517,6 +3315,12 @@ private fun ScrollableCodePreview(
     val horizontalScroll = rememberScrollState()
 
     val lines = remember(code) { code.lines() }
+
+    LaunchedEffect(autoScrollToBottom, code.length, verticalScroll.maxValue) {
+        if (autoScrollToBottom && verticalScroll.maxValue > 0) {
+            verticalScroll.scrollTo(verticalScroll.maxValue)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -2788,4 +3592,306 @@ private fun computeScriptDiffLines(oldScript: String, newScript: String): List<P
         }
     }
     return result
+}
+
+@Composable
+private fun SnapshotDiffDialog(
+    viewModel: Il2CppViewModel,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val snapshots = viewModel.snapshots.value
+    val diffReport = viewModel.diffReport.value
+    val isDiffing = viewModel.isDiffing.value
+    val selectedApp = viewModel.selectedApp.value
+
+    var snapshotLabelInput by remember { mutableStateOf("") }
+    var diffFilter by remember { mutableStateOf("") }
+    var selectedBaseline by remember(snapshots) { mutableStateOf(snapshots.firstOrNull()) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "IL2CPP / UE4 Snapshot Diff",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                        Text(
+                            text = selectedApp?.packageName ?: "No target app selected",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, "Close")
+                    }
+                }
+
+                // Save Current DB as Snapshot Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = snapshotLabelInput,
+                        onValueChange = { snapshotLabelInput = it },
+                        label = { Text("Snapshot Label (optional)", fontSize = 11.sp) },
+                        placeholder = { Text("e.g. v1.4.0 baseline", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    Button(
+                        onClick = {
+                            viewModel.saveCurrentSnapshot(context, snapshotLabelInput) { id ->
+                                Toast.makeText(
+                                    context,
+                                    if (id > 0L) "Snapshot #$id saved!" else "No classes in DB to snapshot",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                if (id > 0L) snapshotLabelInput = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Icon(Icons.Default.Save, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Saved Snapshots List
+                if (snapshots.isEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "No snapshots saved yet. Save the current dump before an app update, then dump again and compare to see shifted method/field offsets.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else {
+                    Text("Saved Snapshots (${snapshots.size}):", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 150.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(snapshots, key = { it.id }) { snap ->
+                            Surface(
+                                color = if (selectedBaseline?.id == snap.id) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedBaseline = snap }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(snap.label, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Text(
+                                            text = "${snap.engineType} • ${snap.classCount} classes" +
+                                                if (snap.appVersion.isNotBlank()) " • v${snap.appVersion}" else "",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                selectedBaseline = snap
+                                                viewModel.compareSnapshotWithCurrent(context, snap, diffFilter)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Text("Diff vs Now", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.deleteSnapshot(context, snap.id) },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.Delete, "Delete Snapshot", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Diff Filter & Copy Summary Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = diffFilter,
+                        onValueChange = { diffFilter = it },
+                        label = { Text("Filter classes / methods", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    if (selectedBaseline != null) {
+                        FilledTonalButton(
+                            onClick = { viewModel.compareSnapshotWithCurrent(context, selectedBaseline!!, diffFilter) },
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Icon(Icons.Default.Search, null, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                    if (diffReport != null) {
+                        IconButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("ReShift Diff", diffReport.formatMarkdownSummary()))
+                                Toast.makeText(context, "Copied Markdown Diff Summary", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Icon(Icons.Default.ContentCopy, "Copy Diff")
+                        }
+                    }
+                }
+
+                if (isDiffing) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                // Diff Results Area
+                diffReport?.let { report ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${report.baselineLabel} -> ${report.targetLabel}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "+${report.addedClassesCount} Added  |  -${report.removedClassesCount} Removed  |  ~${report.modifiedClassesCount} Modified  |  ${report.shiftedMethodsCount} Method RVAs  |  ${report.shiftedFieldsCount} Fields",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(report.entries) { entry ->
+                            val badgeColor = when (entry.changeKind) {
+                                DiffChangeKind.ADDED -> Color(0xFF3FB950)
+                                DiffChangeKind.REMOVED -> Color(0xFFF85149)
+                                DiffChangeKind.MODIFIED -> Color(0xFF58A6FF)
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            color = badgeColor.copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        ) {
+                                            Text(
+                                                text = entry.changeKind.name,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = badgeColor,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = entry.fullName,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+
+                                    entry.shiftedMethods.take(8).forEach { m ->
+                                        Text(
+                                            text = "  M ${m.methodName}: ${m.oldOffsetHex} -> ${m.newOffsetHex} (${m.formatDelta()})",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = Color(0xFF58A6FF)
+                                        )
+                                    }
+                                    entry.shiftedFields.take(8).forEach { f ->
+                                        Text(
+                                            text = "  F ${f.fieldName}: ${f.oldOffsetHex} -> ${f.newOffsetHex} (${f.formatDelta()})",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = Color(0xFFD29922)
+                                        )
+                                    }
+                                    if (entry.addedMethods.isNotEmpty() && entry.changeKind == DiffChangeKind.MODIFIED) {
+                                        Text(
+                                            text = "  +${entry.addedMethods.size} added method(s), -${entry.removedMethods.size} removed",
+                                            fontSize = 10.sp,
+                                            color = Color(0xFF3FB950)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

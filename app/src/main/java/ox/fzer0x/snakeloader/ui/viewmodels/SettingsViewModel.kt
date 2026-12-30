@@ -8,11 +8,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import org.koin.java.KoinJavaComponent
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.ModuleManager
 import ox.fzer0x.snakeloader.SettingsManager
 import ox.fzer0x.snakeloader.UpdateManager
+import ox.fzer0x.snakeloader.ai.AutoConfigRecommendation
+import ox.fzer0x.snakeloader.ai.DeviceHardwareProfile
+import ox.fzer0x.snakeloader.ai.DeviceHardwareProfiler
+import ox.fzer0x.snakeloader.ai.LlmPowerConfig
+import ox.fzer0x.snakeloader.ai.LlmPowerProfile
+import ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine
 import ox.fzer0x.snakeloader.utils.ShellExecutor
 import java.io.File
 
@@ -133,6 +141,57 @@ class SettingsViewModel(
 
     var onDeviceModelPath by mutableStateOf(settings.onDeviceModelPath)
         private set
+
+    var useGbnfGrammar by mutableStateOf(settings.useGbnfGrammarConstrainedTooling)
+        private set
+
+    val llmPowerConfigFlow: StateFlow<LlmPowerConfig>
+        get() = settings.llmPowerConfigFlow
+
+    private fun getOnDeviceLlmEngine(): OnDeviceLlmEngine? = runCatching {
+        KoinJavaComponent.getKoin().get<OnDeviceLlmEngine>()
+    }.getOrNull()
+
+    fun supportsNativeGpuOffload(): Boolean = getOnDeviceLlmEngine()?.supportsNativeGpuOffload() ?: false
+
+    fun isOnDeviceModelLoadedInRam(): Boolean = getOnDeviceLlmEngine()?.isModelLoadedInRam() ?: false
+
+    fun getOnDeviceEngineInfo(): String = getOnDeviceLlmEngine()?.getEngineInfo() ?: "llama.cpp"
+
+    fun probeDeviceHardware(context: Context): DeviceHardwareProfile {
+        return DeviceHardwareProfiler.probe(context, supportsNativeGpuOffload())
+    }
+
+    fun getAutoConfigRecommendation(
+        context: Context,
+        targetProfile: LlmPowerProfile = LlmPowerProfile.AUTO_RECOMMENDED
+    ): AutoConfigRecommendation {
+        return DeviceHardwareProfiler.buildRecommendedConfig(
+            context = context,
+            nativeGpuOffloadSupported = supportsNativeGpuOffload(),
+            targetProfile = targetProfile
+        )
+    }
+
+    fun updateLlmPowerConfig(config: LlmPowerConfig) {
+        val maxCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        settings.llmPowerConfig = config.sanitized(maxCores, supportsNativeGpuOffload())
+    }
+
+    fun applyPowerProfile(context: Context, profile: LlmPowerProfile): AutoConfigRecommendation {
+        val rec = getAutoConfigRecommendation(context, profile)
+        settings.llmPowerConfig = rec.config
+        return rec
+    }
+
+    fun updateUseGbnfGrammar(enabled: Boolean) {
+        useGbnfGrammar = enabled
+        settings.useGbnfGrammarConstrainedTooling = enabled
+    }
+
+    fun unloadOnDeviceModel(): Boolean {
+        return getOnDeviceLlmEngine()?.unloadModelIfIdle("manual_settings_power_menu") ?: false
+    }
 
     fun updateGeminiApiKey(key: String) {
         geminiApiKey = key

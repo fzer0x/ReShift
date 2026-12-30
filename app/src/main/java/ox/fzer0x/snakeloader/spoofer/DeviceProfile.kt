@@ -30,5 +30,12 @@ data class DeviceProfile(
     @SerializedName("glRenderer") val glRenderer: String = "Mali-G715",
     @SerializedName("drmDeviceId") val drmDeviceId: String = "0123456789abcdef",
     @SerializedName("isGlobal") val isGlobal: Boolean = false,
-    @SerializedName("targetPackages") val targetPackages: List<String> = emptyList()
-)
+    @SerializedName("targetPackages") val targetPackages: List<String> = emptyList(),
+    @SerializedName("spoofNativeGpu") val spoofNativeGpu: Boolean? = true,
+    @SerializedName("hideProcAndRoot") val hideProcAndRoot: Boolean? = true,
+    @SerializedName("spoofVerifiedBoot") val spoofVerifiedBoot: Boolean? = true
+) {
+    val isNativeGpuSpoofEnabled: Boolean get() = spoofNativeGpu != false
+    val isProcAndRootHidingEnabled: Boolean get() = hideProcAndRoot != false
+    val isVerifiedBootSpoofEnabled: Boolean get() = spoofVerifiedBoot != false
+}

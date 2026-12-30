@@ -59,7 +59,16 @@ class FridaManager(
     val currentPackageName: StateFlow<String?> = _currentPackageName.asStateFlow()
 
     fun getFridaStatus(): Map<String, Any> {
-        val batchCmd = "echo 'SERVER='; pidof frida-server nm-service frida-inject frida 2>/dev/null; echo 'SELINUX='; getenforce 2>/dev/null; echo 'YAMA='; cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null"
+        val processNames = linkedSetOf(
+            stealthConfig.getBinaryName(StealthConfigManager.DEFAULT_FRIDA_SERVER),
+            stealthConfig.getBinaryName(StealthConfigManager.DEFAULT_FRIDA_INJECT),
+            stealthConfig.getBinaryName(StealthConfigManager.DEFAULT_FRIDA_CLI),
+            "frida-server",
+            "nm-service",
+            "frida-inject",
+            "frida"
+        ).filter { it.isNotBlank() }.joinToString(" ")
+        val batchCmd = "echo 'SERVER='; pidof $processNames 2>/dev/null; echo 'SELINUX='; getenforce 2>/dev/null; echo 'YAMA='; cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null"
         val batchResult = executeRootCommand(batchCmd)
         
         var serverRunning = false
@@ -155,10 +164,10 @@ class FridaManager(
         
         if (nameRunning) return true
         
-        val portCheck = executeRootCommand("netstat -tuln | grep :$port").trim()
+        val portCheck = executeRootCommand("(ss -tuln 2>/dev/null || netstat -tuln 2>/dev/null) | grep -E ':$port([^0-9]|$)'").trim()
         if (portCheck.isNotEmpty()) return true
         
-        return executeRootCommand("pgrep -f $serverName").trim().isNotEmpty()
+        return executeRootCommand("pgrep -x $serverName").trim().isNotEmpty()
     }
 
     fun isFridaRunningSmoothly(): Boolean {
@@ -361,8 +370,17 @@ class FridaManager(
                 executeRootCommand("chmod 755 $availableServer")
                 
                 val port = stealthConfig.getActivePort()
-                
-                val command = "setsid nohup $availableServer -l 127.0.0.1:$port --origin=https://google.com > /dev/null 2>&1 &"
+                val helpOutput = executeRootCommand("$availableServer --help 2>&1")
+                val extraFlags = buildList {
+                    // -P (--disable-preload) prevents Android 16+ SIGKILL during libandroid_runtime/codec2 preload
+                    if (helpOutput.contains("--disable-preload")) add("-P")
+                    // -C (--ignore-crashes) prevents spawning orphan 'logcat -b crash -B' child processes
+                    if (helpOutput.contains("--ignore-crashes")) add("-C")
+                    if (helpOutput.contains("--origin")) add("--origin=https://google.com")
+                }.joinToString(" ")
+
+                val serverLogPath = "${stealthConfig.getBasePath()}/frida_server.log"
+                val command = "setsid nohup $availableServer $extraFlags -l 127.0.0.1:$port > $serverLogPath 2>&1 &"
                 Log.d(TAG, "Starting frida-server: $command")
                 try {
                     Runtime.getRuntime().exec(arrayOf("su", "0", "-c", command))
@@ -372,20 +390,32 @@ class FridaManager(
                 
                 ProcessMonitor.clearCache()
                 
+                // Give frida-server enough time to initialize and bind its socket so a fast crash
+                // (e.g. 500ms SIGKILL) cannot produce a false-positive "started" result.
+                delay(800)
+                
                 var started = false
-                repeat(12) {
-                    if (isFridaServerRunning()) {
-                        started = true
-                        return@repeat
+                repeat(10) {
+                    val portListening = executeRootCommand(
+                        "(ss -tuln 2>/dev/null || netstat -tuln 2>/dev/null) | grep -E ':$port([^0-9]|$)'"
+                    ).trim().isNotEmpty()
+                    if (portListening && isFridaServerRunning()) {
+                        // Confirm process remains stable after binding
+                        delay(400)
+                        if (isFridaServerRunning()) {
+                            started = true
+                            return@repeat
+                        }
                     }
-                    delay(500)
+                    delay(400)
                 }
                 
                 if (started) {
-                    Log.d(TAG, "Frida server successfully started on port $port")
+                    Log.d(TAG, "Frida server successfully started and verified LISTEN on port $port")
                     true
                 } else {
-                    Log.e(TAG, "Frida server failed to start or died immediately")
+                    val errTail = executeRootCommand("tail -n 10 $serverLogPath 2>/dev/null").trim()
+                    Log.e(TAG, "Frida server failed to start or died immediately. Log: $errTail")
                     false
                 }
             } catch (e: Exception) {
@@ -484,16 +514,25 @@ class FridaManager(
 
     private fun deployScriptInternal(content: String): Boolean {
         return try {
-            val sanitized = sanitizeScriptForJavaReady(content)
+            val rpcPortPreamble = buildString {
+                append("globalThis.__RESHIFT_RPC_PORT = ${stealthConfig.getActiveRpcPort()};\n")
+                append("globalThis.__RESHIFT_RPC_SOCKET = \"${stealthConfig.getActiveRpcSocketName()}\";\n")
+                append("globalThis.__RESHIFT_RPC_USE_UNIX = ${stealthConfig.isUnixAbstractRpcEnabled()};\n")
+            }
+            val sanitized = rpcPortPreamble + sanitizeScriptForJavaReady(content)
             val tempFile = File(context.cacheDir, "temp_script.js")
             tempFile.writeText(sanitized)
             tempFile.setReadable(true, false)
-            
+
             val scriptPath = stealthConfig.getActiveScriptPath()
             if (settings.isStealthModeEnabled) {
-                executeRootCommand("mkdir -p ${stealthConfig.getBasePath()} && chmod 777 ${stealthConfig.getBasePath()}")
+                executeRootCommand(
+                    "mkdir -p ${stealthConfig.getBasePath()} && chmod 700 ${stealthConfig.getBasePath()} && " +
+                        "cp ${tempFile.absolutePath} $scriptPath && chmod 600 $scriptPath"
+                )
+            } else {
+                executeRootCommand("cp ${tempFile.absolutePath} $scriptPath && chmod 644 $scriptPath")
             }
-            executeRootCommand("cp ${tempFile.absolutePath} $scriptPath && chmod 644 $scriptPath")
             tempFile.delete()
             true
         } catch (e: Exception) {
@@ -559,6 +598,10 @@ class FridaManager(
                 stalkerManager.reset()
                 stalkerManager.isActive.value = false
 
+                // Start FridaService BEFORE launching the target app so ReShift is still in the foreground
+                // (avoids ForegroundServiceStartNotAllowedException on Android 12+ / targetSdk 35).
+                startFridaForegroundServiceSafely(packageName)
+
                 LogManager.clearFridaLogs()
                 LogManager.addFridaLog("     ____")
                 LogManager.addFridaLog("    / _  |   Frida ${binaryInfo.version} - SnakeLoader Overhaul")
@@ -569,8 +612,14 @@ class FridaManager(
                 delay(1000)
 
                 val helpOutput = ShellExecutor.executeSimple("$cliPath --help", useRoot = true)
+                // Always detect frida-inject by actual binary / help signature, even if selectedFridaBinary is "server" or "cli"
+                // (on Android, getAvailableFridaCli("server") falls back to frida-inject when Python frida CLI is absent,
+                //  and frida-inject -f expects a POSIX executable path rather than an Android package name).
                 val isFridaInject = (selectedFridaBinary == "inject") ||
-                                    (selectedFridaBinary != "server" && selectedFridaBinary != "cli" && cliPath.contains("frida-inject"))
+                                    cliPath.contains("frida-inject", ignoreCase = true) ||
+                                    cliPath == stealthConfig.getActiveInjectPath() ||
+                                    helpOutput.contains("frida-inject", ignoreCase = true) ||
+                                    (helpOutput.contains("-s, --script") && !helpOutput.contains("-l, --load"))
 
                 val flags = mutableListOf<String>()
                 if ((settings.useNoPause || !isFridaInject) && helpOutput.contains("--no-pause")) flags.add("--no-pause")
@@ -580,7 +629,7 @@ class FridaManager(
                     flags.add("off")
                 }
                 if (settings.useDebugLog && helpOutput.contains("--debug")) flags.add("--debug")
-                if (helpOutput.contains("-e, --eternalize") || helpOutput.contains("-e") || cliPath.contains("frida-inject")) {
+                if (helpOutput.contains("-e, --eternalize") || helpOutput.contains("-e") || isFridaInject) {
                     flags.add("-e")
                 }
 
@@ -588,7 +637,7 @@ class FridaManager(
                 val scriptPath = stealthConfig.getActiveScriptPath()
 
                 val commandParts = mutableListOf(cliPath)
-                if (selectedFridaBinary == "server" && (helpOutput.contains("-H, --host") || helpOutput.contains("-H"))) {
+                if (!isFridaInject && selectedFridaBinary == "server" && (helpOutput.contains("-H, --host") || helpOutput.contains("-H"))) {
                     commandParts.add("-H")
                     commandParts.add("127.0.0.1:${stealthConfig.getActivePort()}")
                 }
@@ -598,16 +647,22 @@ class FridaManager(
                     commandParts.add("-f")
                     commandParts.add(packageName)
                 } else {
-                    LogManager.addLog(packageName, "Launching target $packageName via launcher...", isError = false)
-                    executeRootCommand("monkey -p $packageName -c android.intent.category.LAUNCHER 1")
-                    delay(1000)
+                    LogManager.addLog(packageName, "Launching target $packageName via Android launcher...", isError = false)
+                    launchTargetAppReliable(packageName)
 
-                    val targetPid = resolveTargetPid(packageName)
+                    var targetPid: String? = null
+                    repeat(15) {
+                        delay(400)
+                        targetPid = resolveTargetPid(packageName)
+                        if (targetPid != null) return@repeat
+                    }
+
                     if (targetPid != null) {
                         LogManager.addLog(packageName, "Target PID resolved: $targetPid", isError = false)
                         commandParts.add("-p")
                         commandParts.add(targetPid)
                     } else {
+                        LogManager.addLog(packageName, "Warning: Target PID not resolved yet, falling back to -n $packageName", isError = false)
                         commandParts.add("-n")
                         commandParts.add(packageName)
                     }
@@ -620,16 +675,7 @@ class FridaManager(
                 val command = commandParts.joinToString(" ")
                 Log.d(TAG, "Executing: $command")
                 LogManager.addLog(packageName, "Executing command: $command", isError = false)
-                
-                LogManager.addLog(packageName, "Starting FridaService and executing injection...")
-                val serviceIntent = Intent(context, FridaService::class.java).apply {
-                    putExtra("package_name", packageName)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent)
-                } else {
-                    context.startService(serviceIntent)
-                }
+                LogManager.addLog(packageName, "Executing Frida injection...")
 
                 val execCmd = if (isFridaInject) "setsid $command" else command
                 scriptProcess = try {
@@ -690,22 +736,26 @@ class FridaManager(
 
             try {
                 _currentPackageName.value = packageName
+                startFridaForegroundServiceSafely(packageName)
                 LogManager.addLog(packageName, "Attaching Frida script to running process $packageName...")
 
                 val helpOutput = ShellExecutor.executeSimple("$cliPath --help", useRoot = true)
                 val isFridaInject = (selectedFridaBinary == "inject") ||
-                                    (selectedFridaBinary != "server" && selectedFridaBinary != "cli" && cliPath.contains("frida-inject"))
+                                    cliPath.contains("frida-inject", ignoreCase = true) ||
+                                    cliPath == stealthConfig.getActiveInjectPath() ||
+                                    helpOutput.contains("frida-inject", ignoreCase = true) ||
+                                    (helpOutput.contains("-s, --script") && !helpOutput.contains("-l, --load"))
                 val scriptFlag = if (helpOutput.contains("-l, --load")) "-l" else "-s"
                 val scriptPath = stealthConfig.getActiveScriptPath()
 
                 val flags = mutableListOf<String>()
                 if ((settings.useNoPause || !isFridaInject) && helpOutput.contains("--no-pause")) flags.add("--no-pause")
                 if (settings.useRuntimeV8 && helpOutput.contains("--runtime")) flags.add("--runtime=v8")
-                if (helpOutput.contains("-e, --eternalize") || helpOutput.contains("-e") || cliPath.contains("frida-inject")) flags.add("-e")
+                if (helpOutput.contains("-e, --eternalize") || helpOutput.contains("-e") || isFridaInject) flags.add("-e")
 
                 val targetPid = resolveTargetPid(packageName)
                 val commandParts = mutableListOf(cliPath)
-                if (selectedFridaBinary == "server" && (helpOutput.contains("-H, --host") || helpOutput.contains("-H"))) {
+                if (!isFridaInject && selectedFridaBinary == "server" && (helpOutput.contains("-H, --host") || helpOutput.contains("-H"))) {
                     commandParts.add("-H")
                     commandParts.add("127.0.0.1:${stealthConfig.getActivePort()}")
                 }
@@ -723,17 +773,21 @@ class FridaManager(
                         commandParts.add(targetPid)
                     }
                 } else {
-                    LogManager.addLog(packageName, "PID not found for $packageName. Spawning via -f...", isError = false)
+                    LogManager.addLog(packageName, "PID not found for $packageName. Launching target app...", isError = false)
                     if (!isFridaInject && (binaryInfo.isCliCapable || helpOutput.contains("-f, --file"))) {
                         commandParts.add("-f")
                         commandParts.add(packageName)
                     } else {
-                        executeRootCommand("monkey -p $packageName -c android.intent.category.LAUNCHER 1")
-                        delay(1500)
-                        val retryPid = resolveTargetPid(packageName)
+                        launchTargetAppReliable(packageName)
+                        var retryPid: String? = null
+                        repeat(15) {
+                            delay(400)
+                            retryPid = resolveTargetPid(packageName)
+                            if (retryPid != null) return@repeat
+                        }
                         if (retryPid != null) {
                             commandParts.add("-p")
-                            commandParts.add(retryPid)
+                            commandParts.add(retryPid!!)
                         } else {
                             commandParts.add("-n")
                             commandParts.add(packageName)
@@ -772,6 +826,45 @@ class FridaManager(
             } catch (e: Exception) {
                 LogManager.addLog(packageName, "Attach failed: ${e.message}", isError = true)
                 false
+            }
+        }
+    }
+
+    private fun startFridaForegroundServiceSafely(packageName: String) {
+        runCatching {
+            val serviceIntent = Intent(context, FridaService::class.java).apply {
+                putExtra("package_name", packageName)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(serviceIntent)
+            } else {
+                context.startService(serviceIntent)
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "Could not start FridaService foreground notification (continuing injection): ${e.message}")
+        }
+    }
+
+    private fun launchTargetAppReliable(packageName: String) {
+        val launchedViaIntent = runCatching {
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                context.startActivity(launchIntent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        if (!launchedViaIntent) {
+            val resolvedComponent = executeRootCommand(
+                "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $packageName 2>/dev/null | tail -n 1"
+            ).trim()
+            if (resolvedComponent.contains("/")) {
+                executeRootCommand("am start -n $resolvedComponent")
+            } else {
+                executeRootCommand("monkey -p $packageName -c android.intent.category.LAUNCHER 1")
             }
         }
     }

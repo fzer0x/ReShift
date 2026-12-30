@@ -38,6 +38,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Lightbulb
+import org.koin.compose.koinInject
+import ox.fzer0x.snakeloader.SettingsManager
 import ox.fzer0x.snakeloader.spoofer.DeviceProfile
 import ox.fzer0x.snakeloader.spoofer.DeviceSpooferPresets
 import ox.fzer0x.snakeloader.ui.components.*
@@ -53,6 +58,9 @@ fun DeviceSpooferScreen(
     onBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val settingsManager: SettingsManager = koinInject()
+    val isBeginnerMode by settingsManager.beginnerModeFlow.collectAsState()
+    var showTechnicalDetails by remember(isBeginnerMode) { mutableStateOf(!isBeginnerMode) }
     val context = LocalContext.current
 
     Scaffold(
@@ -62,6 +70,7 @@ fun DeviceSpooferScreen(
                 subtitle = "Dynamic Fingerprint Anonymizer",
                 onBack = onBack,
                 actions = {
+                    HelpInfoButton(topic = ReShiftHelpTopics.HardwareSpoofer)
                     IconButton(onClick = { viewModel.randomizeCurrentProfile() }) {
                         Icon(
                             imageVector = Icons.Default.Shuffle,
@@ -81,6 +90,34 @@ fun DeviceSpooferScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item { Spacer(Modifier.height(4.dp)) }
+
+            if (isBeginnerMode) {
+                item {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        shape = ReShiftChipShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Lightbulb,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Quick Guide: 1) Turn on the Spoofer below · 2) Pick a phone preset · 3) Enable ReShift in LSPosed for your target app, then restart that app.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
 
             // 1. Engine Master Toggle & Status Card
             item {
@@ -243,6 +280,29 @@ fun DeviceSpooferScreen(
                     }
                 }
 
+                if (isBeginnerMode) {
+                    item {
+                        OutlinedButton(
+                            onClick = { showTechnicalDetails = !showTechnicalDetails },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = ReShiftButtonShape
+                        ) {
+                            Text(
+                                if (showTechnicalDetails) "Hide Technical Device Properties" else "Show Technical Device Properties",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                if (showTechnicalDetails) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (showTechnicalDetails) {
                 // Box 1: Anonymized Unique Identifiers & Google Ads ID
                 item {
                     SectionHeader(title = "SPOOFED IDENTIFIERS & AD TRACKING")
@@ -449,10 +509,110 @@ fun DeviceSpooferScreen(
                         }
                     }
                 }
+
+                // Box 5: Native Spoofer 2.0 (ByteHook PLT/GOT Controls)
+                item {
+                    SectionHeader(title = "NATIVE SPOOFER 2.0 (C/C++ PLT/GOT)")
+                }
+
+                item {
+                    ReShiftCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.Security,
+                                    contentDescription = null,
+                                    tint = SuccessGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Native libc, GPU & /proc Protection",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                            NativeSpooferToggleRow(
+                                title = "Native GPU Spoofing",
+                                subtitle = "Hooks glGetString, eglQueryString & Vulkan device properties",
+                                checked = profile.isNativeGpuSpoofEnabled,
+                                onCheckedChange = { enabled ->
+                                    viewModel.saveProfile(profile.copy(spoofNativeGpu = enabled))
+                                }
+                            )
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+
+                            NativeSpooferToggleRow(
+                                title = "/proc & Root Stealth",
+                                subtitle = "Filters /proc/self/maps, TracerPid=0, /proc/cpuinfo, su/frida paths & uname()",
+                                checked = profile.isProcAndRootHidingEnabled,
+                                onCheckedChange = { enabled ->
+                                    viewModel.saveProfile(profile.copy(hideProcAndRoot = enabled))
+                                }
+                            )
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+
+                            NativeSpooferToggleRow(
+                                title = "Verified Boot & Security Props",
+                                subtitle = "Spoofs verifiedbootstate=green, flash.locked=1, debuggable=0 & release-keys",
+                                checked = profile.isVerifiedBootSpoofEnabled,
+                                onCheckedChange = { enabled ->
+                                    viewModel.saveProfile(profile.copy(spoofVerifiedBoot = enabled))
+                                }
+                            )
+                        }
+                    }
+                }
+                }
             }
 
             item { Spacer(Modifier.height(16.dp)) }
         }
+    }
+}
+
+@Composable
+private fun NativeSpooferToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
     }
 }
 

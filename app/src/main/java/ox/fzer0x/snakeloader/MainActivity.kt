@@ -51,6 +51,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ox.fzer0x.snakeloader.ui.viewmodels.StatusViewModel
+import ox.fzer0x.snakeloader.ui.components.OnboardingDestination
+import ox.fzer0x.snakeloader.ui.components.OnboardingWizardDialog
 import ox.fzer0x.snakeloader.ui.components.ReShiftBootAnimation
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftDialogShape
@@ -97,8 +99,10 @@ class MainActivity : ComponentActivity() {
                 var bootProgress by remember { mutableFloatStateOf(0.05f) }
 
                 var showModuleDialog by remember { mutableStateOf<ModuleDialogType?>(null) }
+                val isOnboardingCompleted by settingsManager.onboardingCompletedFlow.collectAsState()
+                val isBeginnerMode by settingsManager.beginnerModeFlow.collectAsState()
                 var showTelegramDialog by remember {
-                    mutableStateOf(!settingsManager.isTelegramDialogDismissed) 
+                    mutableStateOf(!settingsManager.isTelegramDialogDismissed && settingsManager.isOnboardingCompleted)
                 }
 
                 val updateState by updateManager.updateState.collectAsState()
@@ -154,10 +158,12 @@ class MainActivity : ComponentActivity() {
                         delay(350)
 
                         withContext(Dispatchers.Main) {
-                            if (!isInstalled) {
-                                showModuleDialog = ModuleDialogType.REQUIRED
-                            } else if (installedVersionCode < assetVersionCode) {
-                                showModuleDialog = ModuleDialogType.UPDATE
+                            if (settingsManager.isOnboardingCompleted) {
+                                if (!isInstalled) {
+                                    showModuleDialog = ModuleDialogType.REQUIRED
+                                } else if (installedVersionCode < assetVersionCode) {
+                                    showModuleDialog = ModuleDialogType.UPDATE
+                                }
                             }
                             isBooting = false
                         }
@@ -168,8 +174,19 @@ class MainActivity : ComponentActivity() {
 
 
 
-                if ((settingsManager.isOverlayEnabled || settingsManager.isLogcatOverlayEnabled) && Settings.canDrawOverlays(this)) {
-                    startService(Intent(this, OverlayService::class.java))
+                LaunchedEffect(Unit) {
+                    if ((settingsManager.isOverlayEnabled || settingsManager.isLogcatOverlayEnabled) && Settings.canDrawOverlays(this@MainActivity)) {
+                        runCatching {
+                            val overlayIntent = Intent(this@MainActivity, OverlayService::class.java)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                startForegroundService(overlayIntent)
+                            } else {
+                                startService(overlayIntent)
+                            }
+                        }.onFailure {
+                            Log.w("MainActivity", "Failed to start OverlayService: ${it.message}")
+                        }
+                    }
                 }
 
                 val navController = rememberNavController()
@@ -260,7 +277,28 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (showTelegramDialog) {
+                    if (!isBooting && !isOnboardingCompleted) {
+                        OnboardingWizardDialog(
+                            isBeginnerMode = isBeginnerMode,
+                            onSelectMode = { settingsManager.isBeginnerMode = it },
+                            hasRoot = statusViewModel.hasRoot,
+                            isModuleInstalled = statusViewModel.isModuleInstalled,
+                            hasModuleUpdate = statusViewModel.hasModuleUpdate,
+                            isFridaRunning = statusViewModel.fridaRunning,
+                            onStartFrida = { statusViewModel.startFridaServer(force = false) },
+                            onFinish = { destination ->
+                                settingsManager.isOnboardingCompleted = true
+                                when (destination) {
+                                    OnboardingDestination.SETTINGS -> navController.navigate(Screen.Settings.route)
+                                    OnboardingDestination.MEMORY_INSPECTOR -> navController.navigate(Screen.MemoryInspector.route)
+                                    OnboardingDestination.IL2CPP_INSPECTOR -> navController.navigate(Screen.Il2CppInspector.route)
+                                    OnboardingDestination.HOME -> Unit
+                                }
+                            }
+                        )
+                    }
+
+                    if (showTelegramDialog && isOnboardingCompleted) {
                         CommunityDialog(
                             onDismiss = { dontShow ->
                                 if (dontShow) settingsManager.isTelegramDialogDismissed = true

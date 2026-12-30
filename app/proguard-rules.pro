@@ -31,9 +31,26 @@
 -keep class ox.fzer0x.snakeloader.ui.viewmodels.AgentLogStep { *; }
 -keep class ox.fzer0x.snakeloader.ui.viewmodels.AiTelemetryInfo { *; }
 
+# Keep AI Power Management Config models for Gson
+-keep class ox.fzer0x.snakeloader.ai.LlmPowerConfig { *; }
+-keep class ox.fzer0x.snakeloader.ai.LlmPowerProfile { *; }
+-keep class ox.fzer0x.snakeloader.ai.KvCacheQuantType { *; }
+-keep class ox.fzer0x.snakeloader.ai.CpuAffinityMode { *; }
+-keep class ox.fzer0x.snakeloader.ai.ThermalGuardPolicy { *; }
+-keep class ox.fzer0x.snakeloader.ai.DeviceRamTier { *; }
+
 # Native JNI Methods & Engine
+-keep class ox.fzer0x.snakeloader.decompiler.NativeAsmEngine {
+    native <methods>;
+}
 -keepclassmembers class ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine {
     native <methods>;
+}
+-keep interface ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine$NativeProgressCallback {
+    *;
+}
+-keep class * implements ox.fzer0x.snakeloader.ai.OnDeviceLlmEngine$NativeProgressCallback {
+    public void onProgress(int, java.lang.String);
 }
 
 # Xposed and LibXposed Entry Points

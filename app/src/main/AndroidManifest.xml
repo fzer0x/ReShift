@@ -139,6 +139,10 @@
                 <action android:name="ox.fzer0x.snakeloader.action.VECTOR_ACTIVATED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name="ox.fzer0x.snakeloader.patcher.SplitInstallResultReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

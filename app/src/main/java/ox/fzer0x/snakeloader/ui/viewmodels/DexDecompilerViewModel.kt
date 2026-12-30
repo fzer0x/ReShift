@@ -15,10 +15,12 @@ import ox.fzer0x.snakeloader.spoofer.DeviceSpooferManager
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.decompiler.*
 import ox.fzer0x.snakeloader.ui.screens.loadInstalledApps
+import ox.fzer0x.snakeloader.utils.AssetScriptResolver
 
 enum class DecompilerMode(val label: String, val badge: String) {
     DEX_CLASSES("DEX Classes & XREFs", "JAVA/SMALI"),
-    NATIVE_ELF("Native Shared Libraries (.so)", "R2/ELF")
+    NATIVE_ELF("Native Shared Libraries (.so)", "R2/ELF"),
+    RUNTIME_UNPACK("JNI Mapper & DEX Unpacker", "LIVE")
 }
 
 enum class SymbolFilter(val label: String) {
@@ -105,6 +107,16 @@ class DexDecompilerViewModel(
     private val _r2Commands = MutableStateFlow<List<String>>(emptyList())
     val r2Commands: StateFlow<List<String>> = _r2Commands.asStateFlow()
 
+    // Live JNI RegisterNatives Auto-Mapper & Runtime DEX Unpacker
+    val jniMappings: StateFlow<List<JniNativeMapping>> = RuntimeUnpackRegistry.jniMappings
+    val unpackedDexFiles: StateFlow<List<UnpackedDexArtifact>> = RuntimeUnpackRegistry.unpackedDexFiles
+
+    private val _activeUnpackedDexName = MutableStateFlow<String?>(null)
+    val activeUnpackedDexName: StateFlow<String?> = _activeUnpackedDexName.asStateFlow()
+
+    private val _isRuntimeTracing = MutableStateFlow(false)
+    val isRuntimeTracing: StateFlow<Boolean> = _isRuntimeTracing.asStateFlow()
+
     fun loadApps(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
             val apps = loadInstalledApps(context)
@@ -122,8 +134,12 @@ class DexDecompilerViewModel(
         _selectedDexMethod.value = null
         _selectedElfLibrary.value = null
         _selectedElfSymbol.value = null
+        _activeUnpackedDexName.value = null
         _statusMessage.value = "Selected target app: ${app.label} (${app.packageName})"
         spooferManager?.onTargetAppSelected(app.packageName, app.label)
+        viewModelScope.launch(Dispatchers.IO) {
+            RuntimeUnpackRegistry.loadPersistedForPackage(context, app.packageName)
+        }
         refreshDecompilerData(context)
     }
 
@@ -206,7 +222,12 @@ class DexDecompilerViewModel(
         return when (filter) {
             SymbolFilter.EXPORTS_ONLY -> symbols.filter { it.bind == "GLOBAL" && it.section != "UNDEF" }
             SymbolFilter.IMPORTS_ONLY -> symbols.filter { it.section == "UNDEF" || it.bind == "WEAK" }
-            SymbolFilter.JNI_ONLY -> symbols.filter { it.name.startsWith("Java_") || it.name == "JNI_OnLoad" }
+            SymbolFilter.JNI_ONLY -> symbols.filter {
+                it.name.startsWith("Java_") ||
+                    it.name == "JNI_OnLoad" ||
+                    it.bind == "REGISTER_NATIVES" ||
+                    it.type == "JNI_REG"
+            }
             SymbolFilter.ALL -> symbols
         }
     }
@@ -227,6 +248,11 @@ class DexDecompilerViewModel(
                     _selectedDexClass.value = classes.firstOrNull()
                     _selectedDexMethod.value = classes.firstOrNull()?.methods?.firstOrNull()
                     _statusMessage.value = "Decompiled ${classes.size} DEX classes & XREFs"
+                } else if (_decompilerMode.value == DecompilerMode.RUNTIME_UNPACK) {
+                    RuntimeUnpackRegistry.loadPersistedForPackage(context, app.packageName)
+                    val jniCount = RuntimeUnpackRegistry.getJniMappingsForPackage(app.packageName).size
+                    val dexCount = RuntimeUnpackRegistry.getUnpackedDexForPackage(app.packageName).size
+                    _statusMessage.value = "Runtime Unpacker ready ($jniCount JNI bindings, $dexCount unpacked DEXs)"
                 } else {
                     val libs = decompilerEngine.getNativeLibraries(app.packageName)
                     _elfLibraries.value = libs
@@ -255,6 +281,119 @@ class DexDecompilerViewModel(
                 _isLoading.value = false
             }
         }
+    }
+
+    fun startRuntimeJniAndDexTrace(
+        context: Context,
+        fridaManager: FridaManager,
+        onResult: (Boolean) -> Unit
+    ) {
+        val app = _selectedApp.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRuntimeTracing.value = true
+            _statusMessage.value = "Injecting JNI RegisterNatives & DEX Unpacker into ${app.packageName}..."
+            val success = try {
+                val baseScript = AssetScriptResolver.readScript(context, "jni_dex_unpacker.js")
+                val scriptWithTarget = "const TARGET_PACKAGE = \"${app.packageName}\";\n$baseScript"
+                fridaManager.executeScriptContent(app.packageName, scriptWithTarget)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed launching runtime unpacker script", e)
+                false
+            }
+            _statusMessage.value = if (success) {
+                "Tracing ${app.packageName}: capturing RegisterNatives & unpacked DEXs..."
+            } else {
+                "Failed to inject jni_dex_unpacker.js — check Frida/Root status"
+            }
+            if (!success) {
+                _isRuntimeTracing.value = false
+            }
+            withContext(Dispatchers.Main) {
+                onResult(success)
+            }
+        }
+    }
+
+    fun pullUnpackedDexFiles(context: Context) {
+        val app = _selectedApp.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoading.value = true
+            _statusMessage.value = "Pulling unpacked DEX files from ${app.packageName}..."
+            val pulled = RuntimeUnpackRegistry.pullUnpackedDexFilesFromTarget(context, app.packageName)
+            _statusMessage.value = "Synced ${pulled.size} unpacked DEX file(s) for ${app.packageName}"
+            _isLoading.value = false
+        }
+    }
+
+    fun openUnpackedDex(context: Context, artifact: UnpackedDexArtifact) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoading.value = true
+            _statusMessage.value = "Opening unpacked DEX ${artifact.fileName} (Zero-Copy)..."
+            val localFile = RuntimeUnpackRegistry.ensureLocalDexFile(context, artifact)
+            if (localFile == null) {
+                _statusMessage.value = "Unable to pull ${artifact.fileName} from target cache (check root access)"
+                _isLoading.value = false
+                return@launch
+            }
+            val classes = decompilerEngine.inspectUnpackedDexFile(localFile, artifact.packageName, _searchQuery.value)
+            _dexClasses.value = classes
+            val tree = DexPackageTreeBuilder.buildPackageTree(classes)
+            _packageTree.value = tree
+            _expandedPackages.value = tree.subpackages.map { it.fullPackagePath }.toSet()
+            _selectedDexClass.value = classes.firstOrNull()
+            _selectedDexMethod.value = classes.firstOrNull()?.methods?.firstOrNull()
+            _activeUnpackedDexName.value = artifact.fileName
+            _decompilerMode.value = DecompilerMode.DEX_CLASSES
+            _statusMessage.value = "Decompiled ${classes.size} classes from unpacked ${artifact.fileName}"
+            generateSnippetForSelection()
+            _isLoading.value = false
+        }
+    }
+
+    fun resetToApkDex(context: Context) {
+        _activeUnpackedDexName.value = null
+        refreshDecompilerData(context)
+    }
+
+    fun inspectJniMapping(mapping: JniNativeMapping, onReady: () -> Unit) {
+        val app = _selectedApp.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoading.value = true
+            val sym = decompilerEngine.disassembleJniMapping(app.packageName, mapping)
+            _selectedElfSymbol.value = sym
+            _selectedElfLibrary.value = ElfModuleData(
+                name = mapping.moduleName,
+                path = mapping.moduleName,
+                fileSizeMb = 0.0,
+                architecture = "ARM64",
+                is64Bit = true,
+                symbols = listOf(sym)
+            )
+            _r2Commands.value = decompilerEngine.generateR2FridaCommands(sym)
+            _generatedScript.value = decompilerEngine.generateJniMappingFridaHook(app.packageName, mapping)
+            _statusMessage.value = "Disassembled JNI ${mapping.shortClassName}.${mapping.methodName} @ ${mapping.moduleName}+${mapping.rvaHex}"
+            _isLoading.value = false
+            withContext(Dispatchers.Main) {
+                onReady()
+            }
+        }
+    }
+
+    fun prepareJniHookScript(mapping: JniNativeMapping, onReady: () -> Unit) {
+        val app = _selectedApp.value ?: return
+        _generatedScript.value = decompilerEngine.generateJniMappingFridaHook(app.packageName, mapping)
+        _r2Commands.value = listOf(
+            "pdf @ ${mapping.rvaHex}  # Disassemble ${mapping.shortClassName}.${mapping.methodName}",
+            "px 64 @ ${mapping.rvaHex} # Hexdump ${mapping.moduleName}+${mapping.rvaHex}"
+        )
+        onReady()
+    }
+
+    fun clearRuntimeCaptures(context: Context) {
+        val app = _selectedApp.value ?: return
+        RuntimeUnpackRegistry.clearForPackage(context, app.packageName)
+        _isRuntimeTracing.value = false
+        _statusMessage.value = "Cleared captured JNI mappings & unpacked DEX records for ${app.packageName}"
     }
 
     fun injectGeneratedScript(fridaManager: FridaManager, onResult: (Boolean) -> Unit) {

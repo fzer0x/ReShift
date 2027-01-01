@@ -73,6 +73,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
     var isOverlayEnabled by remember { mutableStateOf(viewModel.fridaManager.settings.isOverlayEnabled) }
     var isLogcatOverlayEnabled by remember { mutableStateOf(settingsManager.isLogcatOverlayEnabled) }
     var isFridaOverlayEnabled by remember { mutableStateOf(settingsManager.isFridaOverlayEnabled) }
+    var isTrainerOverlayEnabled by remember { mutableStateOf(settingsManager.isTrainerOverlayEnabled) }
     var overlayTextSize by remember { mutableStateOf(settingsManager.overlayTextSize) }
     var overlayOpacity by remember { mutableStateOf(settingsManager.overlayOpacity) }
     var selectedOverlayColor by remember { mutableStateOf(settingsManager.overlayColor) }
@@ -121,7 +122,7 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
     }
 
     fun updateOverlayService() {
-        if (isOverlayEnabled || isLogcatOverlayEnabled || isFridaOverlayEnabled) {
+        if (isOverlayEnabled || isLogcatOverlayEnabled || isFridaOverlayEnabled || isTrainerOverlayEnabled) {
             if (Settings.canDrawOverlays(context)) {
                 context.startForegroundService(Intent(context, OverlayService::class.java))
             }
@@ -273,8 +274,22 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                                 }
                             }
                         )
+                        SettingSwitchRow(
+                            title = "Trainer Overlay",
+                            checked = isTrainerOverlayEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled && !Settings.canDrawOverlays(context)) {
+                                    val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                    context.startActivity(intent)
+                                } else {
+                                    isTrainerOverlayEnabled = enabled
+                                    settingsManager.isTrainerOverlayEnabled = enabled
+                                    updateOverlayService()
+                                }
+                            }
+                        )
 
-                        if ((isOverlayEnabled || isLogcatOverlayEnabled || isFridaOverlayEnabled) && !Settings.canDrawOverlays(context)) {
+                        if ((isOverlayEnabled || isLogcatOverlayEnabled || isFridaOverlayEnabled || isTrainerOverlayEnabled) && !Settings.canDrawOverlays(context)) {
                             Text(
                                 "Permission required for overlays.",
                                 color = MaterialTheme.colorScheme.error,
@@ -1174,6 +1189,71 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                             trackColor = Color(0xFF003300)
                         )
                     }
+
+                    if (viewModel.installSuccess && !viewModel.isInstalling) {
+                        Surface(
+                            color = SuccessGreen.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.CheckCircle, null, tint = SuccessGreen, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "Module installed successfully!",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = SuccessGreen
+                                    )
+                                }
+                                Text(
+                                    "A reboot is recommended to activate Zygisk hooks. Select a method:",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            android.widget.Toast.makeText(context, "Soft-rebooting Zygote...", android.widget.Toast.LENGTH_SHORT).show()
+                                            viewModel.rebootSoft()
+                                            showInstallationDialog = false
+                                        },
+                                        shape = ReShiftChipShape,
+                                        modifier = Modifier.weight(1f).height(36.dp)
+                                    ) {
+                                        Icon(Icons.Default.FlashOn, null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Soft Reboot", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            android.widget.Toast.makeText(context, "Rebooting system...", android.widget.Toast.LENGTH_SHORT).show()
+                                            viewModel.rebootDevice(soft = false)
+                                            showInstallationDialog = false
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                        shape = ReShiftChipShape,
+                                        modifier = Modifier.weight(1f).height(36.dp)
+                                    ) {
+                                        Icon(Icons.Default.RestartAlt, null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Full Reboot", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1182,25 +1262,12 @@ fun SettingsScreen(viewModel: SettingsViewModel, onBack: () -> Unit) {
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (viewModel.installSuccess && !viewModel.isInstalling) {
-                        Button(
-                            onClick = { viewModel.rebootDevice() },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            shape = ReShiftButtonShape,
-                            modifier = Modifier.padding(end = 8.dp)
-                        ) {
-                            Icon(Icons.Default.RestartAlt, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Reboot", fontWeight = FontWeight.Bold)
-                        }
-                    }
-
                     TextButton(
                         onClick = { showInstallationDialog = false },
                         enabled = !viewModel.isInstalling,
                         shape = ReShiftButtonShape
                     ) {
-                        Text(if (viewModel.installSuccess) "Close" else "Done", fontWeight = FontWeight.Bold)
+                        Text(if (viewModel.installSuccess) "Reboot Later" else "Done", fontWeight = FontWeight.Bold)
                     }
                 }
             },

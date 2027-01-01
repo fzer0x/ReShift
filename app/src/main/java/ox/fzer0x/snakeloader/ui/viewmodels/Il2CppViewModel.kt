@@ -26,6 +26,8 @@ import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.LogManager
 import ox.fzer0x.snakeloader.OverlayService
 import ox.fzer0x.snakeloader.ScriptManager
+import ox.fzer0x.snakeloader.data.PatchPreset
+import ox.fzer0x.snakeloader.patcher.DobbyHookGenerator
 import ox.fzer0x.snakeloader.spoofer.DeviceSpooferManager
 import ox.fzer0x.snakeloader.ai.AiGoalPreset
 import ox.fzer0x.snakeloader.ai.AdaptiveLlmRouter
@@ -298,8 +300,23 @@ class Il2CppViewModel(
     private val _errorMessage = mutableStateOf<String?>(null)
     val errorMessage: State<String?> get() = _errorMessage
 
+    enum class HookExportFormat(val label: String) {
+        FRIDA_JS("Frida JS"),
+        DOBBY_CPP("Dobby C++"),
+        DOBBY_JSON("Dobby JSON")
+    }
+
     private val _generatedCodeDialog = mutableStateOf<Pair<String, String>?>(null)
     val generatedCodeDialog: State<Pair<String, String>?> get() = _generatedCodeDialog
+
+    private val _selectedHookFormat = mutableStateOf(HookExportFormat.FRIDA_JS)
+    val selectedHookFormat: State<HookExportFormat> get() = _selectedHookFormat
+
+    private val _selectedDobbyPreset = mutableStateOf(PatchPreset.RET_TRUE)
+    val selectedDobbyPreset: State<PatchPreset> get() = _selectedDobbyPreset
+
+    private var activeHookTargetClass: Il2CppClassData? = null
+    private var activeHookTargetMethod: Il2CppMethodData? = null
 
     // AI Agent State
     private val geminiApiService = GeminiApiService()
@@ -763,6 +780,94 @@ class Il2CppViewModel(
     fun dismissGeneratedCodeDialog() {
         _generatedCodeDialog.value = null
         _aiAgentStatus.value = ""
+        activeHookTargetClass = null
+        activeHookTargetMethod = null
+    }
+
+    fun setHookExportFormat(format: HookExportFormat) {
+        _selectedHookFormat.value = format
+        refreshGeneratedHookCode()
+    }
+
+    fun setDobbyPatchPreset(preset: PatchPreset) {
+        _selectedDobbyPreset.value = preset
+        refreshGeneratedHookCode()
+    }
+
+    private fun refreshGeneratedHookCode() {
+        val klass = activeHookTargetClass ?: return
+        val method = activeHookTargetMethod
+        if (method != null) {
+            renderMethodHookDialog(klass, method)
+        } else {
+            renderClassHookDialog(klass)
+        }
+    }
+
+    fun saveDobbyHookProfile(context: Context): String? {
+        val klass = activeHookTargetClass ?: return null
+        val method = activeHookTargetMethod
+        val pkg = _selectedApp.value?.packageName ?: "unknown"
+        val json = if (method != null) {
+            DobbyHookGenerator.generateMethodHookJson(klass, method, _selectedDobbyPreset.value)
+        } else {
+            DobbyHookGenerator.generateClassHookJson(klass)
+        }
+        val safeName = if (method != null) "${klass.name}_${method.name}" else klass.name
+        val cleanFile = safeName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return try {
+            val dir = File(context.getExternalFilesDir(null), "dobby_hooks")
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, "dobby_${pkg}_${cleanFile}.json")
+            file.writeText(json)
+            file.absolutePath
+        } catch (e: Exception) {
+            Log.e(TAG, "Save Dobby JSON error", e)
+            null
+        }
+    }
+
+    fun deployDobbyHookToZygisk(context: Context): Result<String> {
+        val klass = activeHookTargetClass
+            ?: return Result.failure(IllegalStateException("No active hook target"))
+        val pkg = _selectedApp.value?.packageName
+            ?: return Result.failure(IllegalStateException("No target app selected"))
+        if (!InputValidator.validatePackageName(pkg)) {
+            return Result.failure(IllegalArgumentException("Invalid package name: $pkg"))
+        }
+        if (!ShellExecutor.isRootAvailable()) {
+            return Result.failure(IllegalStateException("Root access required to deploy to /data/adb/reshift/hooks"))
+        }
+
+        val method = activeHookTargetMethod
+        val json = if (method != null) {
+            DobbyHookGenerator.generateMethodHookJson(klass, method, _selectedDobbyPreset.value)
+        } else {
+            DobbyHookGenerator.generateClassHookJson(klass)
+        }
+
+        val remoteDir = "/data/adb/reshift/hooks"
+        val remotePath = "$remoteDir/$pkg.json"
+        val tempFile = File(context.cacheDir, "dobby_deploy_${pkg}.json")
+
+        return try {
+            tempFile.writeText(json)
+            val cmd = "mkdir -p $remoteDir && chmod 700 $remoteDir && " +
+                "cp -f ${InputValidator.escapeShellInput(tempFile.absolutePath)} ${InputValidator.escapeShellInput(remotePath)}.tmp && " +
+                "chmod 600 ${InputValidator.escapeShellInput(remotePath)}.tmp && " +
+                "mv -f ${InputValidator.escapeShellInput(remotePath)}.tmp ${InputValidator.escapeShellInput(remotePath)}"
+            val res = ShellExecutor.execute(cmd, useRoot = true)
+            if (res.isSuccess) {
+                Result.success(remotePath)
+            } else {
+                Result.failure(RuntimeException(res.stderr.ifBlank { res.stdout.ifBlank { "Root copy failed (exit=${res.exitCode})" } }))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Deploy Dobby JSON to Zygisk failed", e)
+            Result.failure(e)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
     }
 
     fun clearAiGeneratedScript() {
@@ -2185,80 +2290,103 @@ class Il2CppViewModel(
     }
 
     fun generateHookCode(klass: Il2CppClassData, method: Il2CppMethodData) {
-        val snippet = """
-            // Frida Hook for ${klass.fullName}::${method.name}
-            // Return Type: ${method.returnType}
-            // Parameters: ${if (method.params.isEmpty()) "None" else method.params.joinToString(", ")}
-            // Relative Offset: ${method.offset} | Absolute Pointer: ${method.pointer}
+        activeHookTargetClass = klass
+        activeHookTargetMethod = method
+        renderMethodHookDialog(klass, method)
+    }
 
-            const il2cppMod = Process.findModuleByName("libil2cpp.so");
-            const il2cppBase = il2cppMod ? il2cppMod.base : null;
-            if (!il2cppBase) {
-                console.log("[-] Error: libil2cpp.so not found in memory!");
-            } else {
-                const relativeOffset = "${method.offset}";
-                const absolutePtrStr = "${method.pointer}";
+    private fun renderMethodHookDialog(klass: Il2CppClassData, method: Il2CppMethodData) {
+        val snippet = when (_selectedHookFormat.value) {
+            HookExportFormat.DOBBY_CPP -> DobbyHookGenerator.generateMethodHookCpp(klass, method)
+            HookExportFormat.DOBBY_JSON -> DobbyHookGenerator.generateMethodHookJson(klass, method, _selectedDobbyPreset.value)
+            HookExportFormat.FRIDA_JS -> """
+                // Frida Hook for ${klass.fullName}::${method.name}
+                // Return Type: ${method.returnType}
+                // Parameters: ${if (method.params.isEmpty()) "None" else method.params.joinToString(", ")}
+                // Relative Offset: ${method.offset} | Absolute Pointer: ${method.pointer}
 
-                let targetAddress = null;
-                if (relativeOffset && relativeOffset !== "0x0" && relativeOffset !== "0x00") {
-                    targetAddress = il2cppBase.add(ptr(relativeOffset));
-                } else if (absolutePtrStr && absolutePtrStr !== "0x0" && absolutePtrStr !== "0x00") {
-                    targetAddress = ptr(absolutePtrStr);
-                }
-
-                if (!targetAddress) {
-                    console.log("[-] Invalid target address/offset for ${method.name}");
+                const il2cppMod = Process.findModuleByName("libil2cpp.so");
+                const il2cppBase = il2cppMod ? il2cppMod.base : null;
+                if (!il2cppBase) {
+                    console.log("[-] Error: libil2cpp.so not found in memory!");
                 } else {
-                    console.log("[+] Hooking ${klass.name}::${method.name} at " + targetAddress);
+                    const relativeOffset = "${method.offset}";
+                    const absolutePtrStr = "${method.pointer}";
 
-                    Interceptor.attach(targetAddress, {
-                        onEnter: function (args) {
-                            console.log("[+] Intercepted ${klass.name}::${method.name}");
-                            console.log("    this (args[0]): " + args[0]);
-                            ${method.params.mapIndexed { idx, p -> "console.log('    arg${idx + 1} ($p): ' + args[${idx + 1}]);" }.joinToString("\n                            ")}
-                        },
-                        onLeave: function (retval) {
-                            console.log("[+] ${method.name} returned: " + retval);
-                        }
-                    });
+                    let targetAddress = null;
+                    if (relativeOffset && relativeOffset !== "0x0" && relativeOffset !== "0x00") {
+                        targetAddress = il2cppBase.add(ptr(relativeOffset));
+                    } else if (absolutePtrStr && absolutePtrStr !== "0x0" && absolutePtrStr !== "0x00") {
+                        targetAddress = ptr(absolutePtrStr);
+                    }
+
+                    if (!targetAddress) {
+                        console.log("[-] Invalid target address/offset for ${method.name}");
+                    } else {
+                        console.log("[+] Hooking ${klass.name}::${method.name} at " + targetAddress);
+
+                        Interceptor.attach(targetAddress, {
+                            onEnter: function (args) {
+                                console.log("[+] Intercepted ${klass.name}::${method.name}");
+                                console.log("    this (args[0]): " + args[0]);
+                                ${method.params.mapIndexed { idx, p -> "console.log('    arg${idx + 1} ($p): ' + args[${idx + 1}]);" }.joinToString("\n                                ")}
+                            },
+                            onLeave: function (retval) {
+                                console.log("[+] ${method.name} returned: " + retval);
+                            }
+                        });
+                    }
                 }
-            }
-        """.trimIndent()
+            """.trimIndent()
+        }
 
         _generatedCodeDialog.value = Pair("Hook: ${klass.name}::${method.name}", snippet)
     }
 
     fun generateClassHookCode(klass: Il2CppClassData) {
+        activeHookTargetClass = klass
+        activeHookTargetMethod = null
+        renderClassHookDialog(klass)
+    }
+
+    private fun renderClassHookDialog(klass: Il2CppClassData) {
         val validMethods = klass.methods.filter { it.offset != "0x0" && it.offset != "0x00" && it.offset.isNotBlank() }
-        val sb = StringBuilder()
-        sb.append("// ReShift Frida Hook Suite for Class: ${klass.fullName}\n")
-        sb.append("// Assembly: ${klass.assembly} | Total Methods: ${klass.methods.size} | Hookable Offsets: ${validMethods.size}\n\n")
-        sb.append("const il2cppMod = Process.findModuleByName('libil2cpp.so');\n")
-        sb.append("const il2cppBase = il2cppMod ? il2cppMod.base : null;\n")
-        sb.append("if (!il2cppBase) {\n")
-        sb.append("    console.error('[-] libil2cpp.so not loaded in process!');\n")
-        sb.append("} else {\n")
-        sb.append("    console.log('[+] Initializing Class Hooks for ${klass.name}...');\n\n")
+        val snippet = when (_selectedHookFormat.value) {
+            HookExportFormat.DOBBY_CPP -> DobbyHookGenerator.generateClassHookCpp(klass)
+            HookExportFormat.DOBBY_JSON -> DobbyHookGenerator.generateClassHookJson(klass)
+            HookExportFormat.FRIDA_JS -> {
+                val sb = StringBuilder()
+                sb.append("// ReShift Frida Hook Suite for Class: ${klass.fullName}\n")
+                sb.append("// Assembly: ${klass.assembly} | Total Methods: ${klass.methods.size} | Hookable Offsets: ${validMethods.size}\n\n")
+                sb.append("const il2cppMod = Process.findModuleByName('libil2cpp.so');\n")
+                sb.append("const il2cppBase = il2cppMod ? il2cppMod.base : null;\n")
+                sb.append("if (!il2cppBase) {\n")
+                sb.append("    console.error('[-] libil2cpp.so not loaded in process!');\n")
+                sb.append("} else {\n")
+                sb.append("    console.log('[+] Initializing Class Hooks for ${klass.name}...');\n\n")
 
-        validMethods.forEachIndexed { index, method ->
-            sb.append("    // [Method $index] ${method.returnType} ${method.name}(${method.params.joinToString(", ")})\n")
-            sb.append("    try {\n")
-            sb.append("        const target_${index} = il2cppBase.add(ptr('${method.offset}'));\n")
-            sb.append("        Interceptor.attach(target_${index}, {\n")
-            sb.append("            onEnter(args) {\n")
-            sb.append("                console.log('[+] [${klass.name}] ${method.name}() called');\n")
-            sb.append("            },\n")
-            sb.append("            onLeave(retval) {\n")
-            sb.append("                // console.log('    Return: ' + retval);\n")
-            sb.append("            }\n")
-            sb.append("        });\n")
-            sb.append("    } catch(err) {\n")
-            sb.append("        console.error('[-] Failed to hook ${method.name} at ${method.offset}: ' + err);\n")
-            sb.append("    }\n\n")
+                validMethods.forEachIndexed { index, method ->
+                    sb.append("    // [Method $index] ${method.returnType} ${method.name}(${method.params.joinToString(", ")})\n")
+                    sb.append("    try {\n")
+                    sb.append("        const target_${index} = il2cppBase.add(ptr('${method.offset}'));\n")
+                    sb.append("        Interceptor.attach(target_${index}, {\n")
+                    sb.append("            onEnter(args) {\n")
+                    sb.append("                console.log('[+] [${klass.name}] ${method.name}() called');\n")
+                    sb.append("            },\n")
+                    sb.append("            onLeave(retval) {\n")
+                    sb.append("                // console.log('    Return: ' + retval);\n")
+                    sb.append("            }\n")
+                    sb.append("        });\n")
+                    sb.append("    } catch(err) {\n")
+                    sb.append("        console.error('[-] Failed to hook ${method.name} at ${method.offset}: ' + err);\n")
+                    sb.append("    }\n\n")
+                }
+                sb.append("}\n")
+                sb.toString()
+            }
         }
-        sb.append("}\n")
 
-        _generatedCodeDialog.value = Pair("Class Hook: ${klass.name} (${validMethods.size} methods)", sb.toString())
+        _generatedCodeDialog.value = Pair("Class Hook: ${klass.name} (${validMethods.size} methods)", snippet)
     }
 
     fun generateCSharpPseudocode(klass: Il2CppClassData): String {

@@ -175,17 +175,21 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             } catch (e: Exception) {}
         }
 
-        if (trainerComposeView == null) {
-            trainerComposeView = createTrainerOverlayView()
-            try {
-                windowManager.addView(trainerComposeView, trainerOverlayParams)
-            } catch (e: Exception) {
-                Log.e("OverlayService", "Error adding trainerComposeView: ${e.message}", e)
+        if (settings.isTrainerOverlayEnabled) {
+            if (trainerComposeView == null) {
+                trainerComposeView = createTrainerOverlayView()
+                try {
+                    windowManager.addView(trainerComposeView, trainerOverlayParams)
+                } catch (e: Exception) {
+                    Log.e("OverlayService", "Error adding trainerComposeView: ${e.message}", e)
+                }
+            } else {
+                try {
+                    windowManager.updateViewLayout(trainerComposeView, trainerOverlayParams)
+                } catch (e: Exception) {}
             }
         } else {
-            try {
-                windowManager.updateViewLayout(trainerComposeView, trainerOverlayParams)
-            } catch (e: Exception) {}
+            trainerComposeView?.let { try { windowManager.removeView(it) } catch(e: Exception) {}; trainerComposeView = null }
         }
         
         return START_STICKY
@@ -220,7 +224,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 val logs = remember(type, scriptLogs, logcatLogs, fridaLogs) {
                     when (type) {
                         TYPE_SCRIPT -> scriptLogs
-                        TYPE_LOGCAT -> logcatLogs.filter { it.isScriptRelated }
+                        TYPE_LOGCAT -> logcatLogs
                         TYPE_FRIDA -> fridaLogs
                         else -> emptyList()
                     }
@@ -367,7 +371,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                             fridaComposeView?.let { try { windowManager.removeView(it) } catch(e: Exception) {}; fridaComposeView = null }
                         }
                     }
-                    if (!settings.isOverlayEnabled && !settings.isLogcatOverlayEnabled && !settings.isFridaOverlayEnabled) {
+                    if (!settings.isOverlayEnabled && !settings.isLogcatOverlayEnabled && !settings.isFridaOverlayEnabled && !settings.isTrainerOverlayEnabled) {
                         stopSelf()
                     }
                 }, modifier = Modifier.size(20.dp)) {
@@ -736,6 +740,19 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                                     }
                                     IconButton(onClick = { isTrainerMinimized.value = true }, modifier = Modifier.size(24.dp)) {
                                         Icon(Icons.Default.Remove, "Minimize", tint = Color.LightGray, modifier = Modifier.size(16.dp))
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val settings = SettingsManager(this@OverlayService)
+                                            settings.isTrainerOverlayEnabled = false
+                                            trainerComposeView?.let { try { windowManager.removeView(it) } catch(e: Exception) {}; trainerComposeView = null }
+                                            if (!settings.isOverlayEnabled && !settings.isLogcatOverlayEnabled && !settings.isFridaOverlayEnabled && !settings.isTrainerOverlayEnabled) {
+                                                stopSelf()
+                                            }
+                                        },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, "Close Trainer", tint = Color.LightGray, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }

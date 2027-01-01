@@ -64,14 +64,21 @@ class ScriptManager(private val context: Context) {
             }
 
             val result = extractMetadata(updatedContent)
-            val metadata = result["metadata"] as ModuleMetadata
+            val extractedMetadata = result["metadata"] as ModuleMetadata
             val description = (result["description"] as? String)
             
             val currentPlaceholder = script.description?.contains("Imported from", ignoreCase = true) ?: true
             val newDescription = if (currentPlaceholder && description != null) description else script.description
             
-            if (updatedContent != script.content || script.metadata != metadata || script.description != newDescription) {
-                _scripts[index] = script.copy(content = updatedContent, metadata = metadata, description = newDescription)
+            val mergedMetadata = extractedMetadata.copy(
+                runtime = script.metadata.runtime ?: extractedMetadata.runtime,
+                useNoPause = script.metadata.useNoPause ?: extractedMetadata.useNoPause,
+                useExceptorOff = script.metadata.useExceptorOff ?: extractedMetadata.useExceptorOff,
+                scriptParams = if (script.metadata.scriptParams.isNotEmpty()) script.metadata.scriptParams else extractedMetadata.scriptParams
+            )
+
+            if (updatedContent != script.content || script.metadata != mergedMetadata || script.description != newDescription) {
+                _scripts[index] = script.copy(content = updatedContent, metadata = mergedMetadata, description = newDescription)
                 modified = true
             }
         }
@@ -358,6 +365,57 @@ class ScriptManager(private val context: Context) {
         return newScript
     }
 
+    fun updateScriptRuntime(
+        scriptId: String,
+        runtime: String?,
+        useNoPause: Boolean?,
+        useExceptorOff: Boolean?,
+        settingsManager: SettingsManager? = null
+    ) {
+        val index = _scripts.indexOfFirst { it.id == scriptId }
+        if (index != -1) {
+            val currentMeta = _scripts[index].metadata
+            val updatedMeta = currentMeta.copy(
+                runtime = runtime,
+                useNoPause = useNoPause,
+                useExceptorOff = useExceptorOff
+            )
+            _scripts[index] = _scripts[index].copy(metadata = updatedMeta)
+            saveToFile(scriptsFile, _scripts)
+
+            if (settingsManager != null) {
+                val assignedApps = getAppsForScript(scriptId)
+                assignedApps.forEach { pkg ->
+                    val currentAppConfig = settingsManager.getAppLaunchConfig(pkg)
+                    val updatedAppConfig = currentAppConfig.copy(
+                        useRuntimeV8 = if (runtime?.equals("v8", ignoreCase = true) == true) true else currentAppConfig.useRuntimeV8,
+                        useNoPause = if (useNoPause == true) true else currentAppConfig.useNoPause,
+                        useExceptorOff = if (useExceptorOff == true) true else currentAppConfig.useExceptorOff
+                    )
+                    settingsManager.setAppLaunchConfig(pkg, updatedAppConfig)
+                }
+            }
+        }
+    }
+
+    fun setScriptParams(scriptId: String, params: Map<String, String>) {
+        val index = _scripts.indexOfFirst { it.id == scriptId }
+        if (index != -1) {
+            val currentMeta = _scripts[index].metadata
+            val updatedMeta = currentMeta.copy(scriptParams = params)
+            _scripts[index] = _scripts[index].copy(metadata = updatedMeta)
+            saveToFile(scriptsFile, _scripts)
+        }
+    }
+
+    fun updateScriptMetadata(scriptId: String, metadata: ModuleMetadata) {
+        val index = _scripts.indexOfFirst { it.id == scriptId }
+        if (index != -1) {
+            _scripts[index] = _scripts[index].copy(metadata = metadata)
+            saveToFile(scriptsFile, _scripts)
+        }
+    }
+
     fun extractMetadata(content: String): Map<String, Any?> {
         var name: String? = null
         var version: String? = null
@@ -366,6 +424,10 @@ class ScriptManager(private val context: Context) {
         var category: String? = null
         var apkPath: String? = null
         var noEdit = false
+        var runtime: String? = null
+        var useNoPause: Boolean? = null
+        var useExceptorOff: Boolean? = null
+        val scriptParams = mutableMapOf<String, String>()
         val targetPackages = mutableListOf<String>()
 
         val lines = content.lines().take(120)
@@ -423,6 +485,24 @@ class ScriptManager(private val context: Context) {
                 lower.equals("@noedit") || lower.startsWith("noedit:") -> {
                     noEdit = true
                 }
+                lower.startsWith("@runtime") || lower.startsWith("runtime:") -> {
+                    val value = cleanLine.substringAfter(":").removePrefix("@runtime").trim().removePrefix(":").removePrefix("=").trim().lowercase()
+                    if (value.isNotBlank()) runtime = value
+                }
+                lower.startsWith("@nopause") || lower.startsWith("nopause:") || lower.contains("--no-pause") -> {
+                    useNoPause = true
+                }
+                lower.startsWith("@exceptor") || lower.startsWith("exceptor:") -> {
+                    if (lower.contains("off")) useExceptorOff = true
+                }
+                lower.startsWith("@param") || lower.startsWith("param:") -> {
+                    val pair = cleanLine.substringAfter(":").removePrefix("@param").trim().removePrefix(":").trim()
+                    if (pair.contains("=") || pair.contains(":")) {
+                        val k = if (pair.contains("=")) pair.substringBefore("=").trim() else pair.substringBefore(":").trim()
+                        val v = if (pair.contains("=")) pair.substringAfter("=").trim() else pair.substringAfter(":").trim()
+                        if (k.isNotBlank()) scriptParams[k] = v
+                    }
+                }
                 lower.startsWith("@target") || lower.startsWith("target:") -> {
                     val pkg = cleanLine.substringAfter(":").removePrefix("@target").trim().removePrefix(":").trim()
                     if (pkg.isNotEmpty() && !pkg.startsWith("0x")) {
@@ -451,7 +531,11 @@ class ScriptManager(private val context: Context) {
                 targetPackages = targetPackages,
                 noEdit = noEdit,
                 category = category,
-                apkPath = apkPath
+                apkPath = apkPath,
+                runtime = runtime,
+                useNoPause = useNoPause,
+                useExceptorOff = useExceptorOff,
+                scriptParams = scriptParams
             ),
             "description" to description
         )

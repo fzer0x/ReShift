@@ -289,7 +289,8 @@ class FridaApkPatcherTest {
             targetSoName = "libil2cpp.so",
             gadgetLibName = "libaudio_core.so",
             mode = GadgetInteractionMode.SCRIPT,
-            embeddedScriptContent = "console.log('ReShift Standalone Hook Active');"
+            embeddedScriptContent = "console.log('ReShift Standalone Hook Active');",
+            signingOptions = ApkSigningOptions(v1Enabled = true, v2Enabled = true, v3Enabled = true)
         )
         val outcome = FridaApkPatcherEngine.patchApk(
             config = config,
@@ -698,6 +699,43 @@ class FridaApkPatcherTest {
             "florida-gadget-16.5.9-android-x86.so.xz",
             FridaApkPatcherEngine.findMatchingGadgetAsset(releaseJson, "x86")?.first
         )
+
+        // Verify empty CI releases (Florida / StrongR) and drafts are skipped automatically
+        val releasesList = listOf(
+            com.google.gson.JsonParser.parseString(
+                """{"tag_name":"17.32.3","draft":false,"assets":[]}"""
+            ).asJsonObject,
+            com.google.gson.JsonParser.parseString(
+                """{"tag_name":"17.32.2","draft":true,"assets":[{"name":"hluda-gadget-17.32.2-android-arm64.so.gz","browser_download_url":"https://example.com/draft.so.gz"}]}"""
+            ).asJsonObject,
+            com.google.gson.JsonParser.parseString(
+                """{"tag_name":"16.5.6","draft":false,"assets":[
+                    {"name":"hluda-gadget-16.5.6-linux-arm64.so.gz","browser_download_url":"https://example.com/linux.so.gz"},
+                    {"name":"hluda-gadget-16.5.6-android-arm64.so.gz","browser_download_url":"https://example.com/android-arm64.so.gz"}
+                ]}"""
+            ).asJsonObject
+        )
+        val skipped = FridaApkPatcherEngine.findFirstMatchingReleaseAsset(releasesList, "arm64-v8a")
+        assertNotNull(skipped)
+        assertEquals("16.5.6", skipped!!.second.tag)
+        assertEquals("hluda-gadget-16.5.6-android-arm64.so.gz", skipped.second.fileName)
+
+        // Verify direct fallback URLs for stealth presets
+        val floridaFallback = GadgetSourcePreset.FLORIDA.buildDirectFallbackAsset("arm64-v8a")
+        assertNotNull(floridaFallback)
+        assertEquals("17.9.1", floridaFallback!!.first)
+        assertEquals("florida-gadget-17.9.1-android-arm64.so.gz", floridaFallback.second)
+        assertTrue(floridaFallback.third.startsWith("https://github.com/Ylarod/Florida/releases/download/17.9.1/"))
+
+        val strongrFallback = GadgetSourcePreset.STRONGR.buildDirectFallbackAsset("armeabi-v7a")
+        assertNotNull(strongrFallback)
+        assertEquals("16.5.6", strongrFallback!!.first)
+        assertEquals("hluda-gadget-16.5.6-android-arm.so.gz", strongrFallback.second)
+
+        val undetectedFallback = GadgetSourcePreset.UNDETECTED.buildDirectFallbackAsset("arm64-v8a")
+        assertNotNull(undetectedFallback)
+        assertEquals("undetected-frida-gadget-17.32.3-android-arm64.so.xz", undetectedFallback!!.second)
+        assertTrue(undetectedFallback.third.contains("zer0def/undetected-frida"))
 
         // Verify GZIP decompression round-trip
         val workDir = File.createTempFile("gzip_roundtrip_test_", "").apply {

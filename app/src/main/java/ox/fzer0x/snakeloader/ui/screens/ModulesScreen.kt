@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,10 +39,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import kotlinx.coroutines.launch
+import ox.fzer0x.snakeloader.AppInfo
 import ox.fzer0x.snakeloader.DownloadedScript
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.ModuleMetadata
+import ox.fzer0x.snakeloader.OverlayService
 import ox.fzer0x.snakeloader.ScriptManager
+import ox.fzer0x.snakeloader.SettingsManager
 import ox.fzer0x.snakeloader.ui.components.BadgePill
 import ox.fzer0x.snakeloader.ui.components.GuidedEmptyStateCard
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
@@ -53,6 +57,22 @@ import ox.fzer0x.snakeloader.ui.theme.SuccessGreen
 import ox.fzer0x.snakeloader.ui.theme.WarningOrange
 import java.io.File
 import java.net.URL
+
+private fun updateOverlayService(context: Context, settings: SettingsManager) {
+    val anyEnabled = settings.isOverlayEnabled || settings.isLogcatOverlayEnabled || settings.isFridaOverlayEnabled || settings.isTrainerOverlayEnabled
+    if (anyEnabled) {
+        if (Settings.canDrawOverlays(context)) {
+            val intent = Intent(context, OverlayService::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    } else {
+        context.stopService(Intent(context, OverlayService::class.java))
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,9 +91,24 @@ fun ModulesScreen(
     var showMenu by remember { mutableStateOf(false) }
     val isBeginnerMode by fridaManager.settings.beginnerModeFlow.collectAsState()
 
+    var isScriptOverlayActive by remember { mutableStateOf(fridaManager.settings.isOverlayEnabled) }
+    var isFridaOverlayActive by remember { mutableStateOf(fridaManager.settings.isFridaOverlayEnabled) }
+    var isLogcatOverlayActive by remember { mutableStateOf(fridaManager.settings.isLogcatOverlayEnabled) }
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    fun checkOverlayPermissionAndToggle(onPermissionGranted: () -> Unit) {
+        if (!Settings.canDrawOverlays(context)) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                context.startActivity(intent)
+            } catch (_: Exception) {}
+        } else {
+            onPermissionGranted()
+        }
+    }
 
     fun refresh() {
         allScripts = scriptManager.getScripts()
@@ -136,6 +171,46 @@ fun ModulesScreen(
                             },
                             leadingIcon = { Icon(Icons.Default.Close, contentDescription = "Close ReShift", tint = MaterialTheme.colorScheme.error) }
                         )
+                        DropdownMenuItem(
+                            text = { Text(if (isScriptOverlayActive) "Stop Script HUD" else "Start Script HUD") },
+                            onClick = {
+                                showMenu = false
+                                checkOverlayPermissionAndToggle {
+                                    val next = !isScriptOverlayActive
+                                    isScriptOverlayActive = next
+                                    fridaManager.settings.isOverlayEnabled = next
+                                    updateOverlayService(context, fridaManager.settings)
+                                }
+                            },
+                            leadingIcon = { Icon(Icons.Default.Description, null, tint = if (isScriptOverlayActive) SuccessGreen else MaterialTheme.colorScheme.onSurface) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isFridaOverlayActive) "Stop Frida HUD" else "Start Frida HUD") },
+                            onClick = {
+                                showMenu = false
+                                checkOverlayPermissionAndToggle {
+                                    val next = !isFridaOverlayActive
+                                    isFridaOverlayActive = next
+                                    fridaManager.settings.isFridaOverlayEnabled = next
+                                    updateOverlayService(context, fridaManager.settings)
+                                }
+                            },
+                            leadingIcon = { Icon(Icons.Default.Terminal, null, tint = if (isFridaOverlayActive) Color(0xFFFFD54F) else MaterialTheme.colorScheme.onSurface) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isLogcatOverlayActive) "Stop Logcat HUD" else "Start Logcat HUD") },
+                            onClick = {
+                                showMenu = false
+                                checkOverlayPermissionAndToggle {
+                                    val next = !isLogcatOverlayActive
+                                    isLogcatOverlayActive = next
+                                    fridaManager.settings.isLogcatOverlayEnabled = next
+                                    updateOverlayService(context, fridaManager.settings)
+                                }
+                            },
+                            leadingIcon = { Icon(Icons.Default.BugReport, null, tint = if (isLogcatOverlayActive) Color(0xFF64B5F6) else MaterialTheme.colorScheme.onSurface) }
+                        )
+                        HorizontalDivider()
                         DropdownMenuItem(
                             text = { Text("Frida Toolbox") },
                             onClick = {
@@ -256,6 +331,62 @@ fun ModulesScreen(
                     )
                 }
 
+                // OVERLAY HUD QUICK CONTROLS
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OverlayToggleChip(
+                        label = if (isScriptOverlayActive) "Script HUD ON" else "Script HUD",
+                        active = isScriptOverlayActive,
+                        color = SuccessGreen,
+                        icon = Icons.Default.Description,
+                        onClick = {
+                            checkOverlayPermissionAndToggle {
+                                val next = !isScriptOverlayActive
+                                isScriptOverlayActive = next
+                                fridaManager.settings.isOverlayEnabled = next
+                                updateOverlayService(context, fridaManager.settings)
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    OverlayToggleChip(
+                        label = if (isFridaOverlayActive) "Frida HUD ON" else "Frida HUD",
+                        active = isFridaOverlayActive,
+                        color = Color(0xFFFFD54F),
+                        icon = Icons.Default.Terminal,
+                        onClick = {
+                            checkOverlayPermissionAndToggle {
+                                val next = !isFridaOverlayActive
+                                isFridaOverlayActive = next
+                                fridaManager.settings.isFridaOverlayEnabled = next
+                                updateOverlayService(context, fridaManager.settings)
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    OverlayToggleChip(
+                        label = if (isLogcatOverlayActive) "Logcat HUD ON" else "Logcat HUD",
+                        active = isLogcatOverlayActive,
+                        color = Color(0xFF64B5F6),
+                        icon = Icons.Default.BugReport,
+                        onClick = {
+                            checkOverlayPermissionAndToggle {
+                                val next = !isLogcatOverlayActive
+                                isLogcatOverlayActive = next
+                                fridaManager.settings.isLogcatOverlayEnabled = next
+                                updateOverlayService(context, fridaManager.settings)
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
                 if (isBeginnerMode && sortedScripts.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Row(
@@ -320,6 +451,7 @@ fun ModulesScreen(
                         ModuleListItem(
                             script = script,
                             scriptManager = scriptManager,
+                            fridaManager = fridaManager,
                             onRefresh = { refresh() },
                             onEdit = {
                                 if (script.metadata.noEdit) {
@@ -508,17 +640,47 @@ fun installApkFromAssets(context: Context, apkPath: String) {
 fun ModuleListItem(
     script: DownloadedScript,
     scriptManager: ScriptManager,
+    fridaManager: FridaManager,
     onRefresh: () -> Unit,
     onEdit: () -> Unit,
     onNavigateToDetails: () -> Unit,
     onDuplicate: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val appCount = remember(script.id) { scriptManager.getAppCountForScript(script.id) }
+    val assignedApps = remember(script.id) { scriptManager.getAppsForScript(script.id) }
     var isEnabled by remember(script.id) { mutableStateOf(script.isEnabled) }
     var showMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showParamsDialog by remember { mutableStateOf(false) }
+    var showInjectAppPicker by remember { mutableStateOf(false) }
     var isExpanded by remember { mutableStateOf(false) }
+
+    fun launchInject(targetPackage: String) {
+        scope.launch {
+            val scripts = scriptManager.getAssignmentsForApp(targetPackage)
+            val scriptsToRun = if (scripts.any { it.id == script.id }) scripts else scripts + script
+            val combinedScript = scriptsToRun.joinToString("\n\n") { s ->
+                "// --- ${s.name} ---\n${s.content}"
+            }
+            Toast.makeText(context, "Injecting '${script.name}' into $targetPackage...", Toast.LENGTH_SHORT).show()
+            val success = fridaManager.executeScriptContent(targetPackage, combinedScript)
+            if (success) {
+                scriptManager.addToRecentApps(targetPackage)
+            } else {
+                Toast.makeText(context, "Frida Injection failed for $targetPackage", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun onInjectClick() {
+        if (assignedApps.size == 1) {
+            launchInject(assignedApps.first())
+        } else {
+            showInjectAppPicker = true
+        }
+    }
 
     // DYNAMIC CATEGORY & ICON DETERMINATION
     val folderName = remember(script.path) {
@@ -707,6 +869,50 @@ fun ModuleListItem(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
+                    }
+                }
+
+                if (script.metadata.runtime?.equals("v8", ignoreCase = true) == true) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = ReShiftChipShape
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Speed, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(10.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text(
+                                text = "V8 ENGINE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Black,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+
+                if (script.metadata.scriptParams.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = ReShiftChipShape
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Tune, null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(10.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text(
+                                text = "${script.metadata.scriptParams.size} PARAMS",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
                     }
                 }
 
@@ -930,6 +1136,32 @@ fun ModuleListItem(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // START FRIDA INJECT BUTTON
+                    IconButton(
+                        onClick = { onInjectClick() },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Start Frida Inject",
+                            modifier = Modifier.size(20.dp),
+                            tint = SuccessGreen
+                        )
+                    }
+
+                    // PARAMETERS BUTTON
+                    IconButton(
+                        onClick = { showParamsDialog = true },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "Module Parameters & Runtime",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (script.metadata.runtime != null || script.metadata.scriptParams.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
                     // EDIT CODE BUTTON
                     IconButton(
                         onClick = onEdit,
@@ -973,6 +1205,24 @@ fun ModuleListItem(
                             expanded = showMenu,
                             onDismissRequest = { showMenu = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("Start Frida Inject", fontWeight = FontWeight.Bold, color = SuccessGreen) },
+                                onClick = {
+                                    showMenu = false
+                                    onInjectClick()
+                                },
+                                leadingIcon = { Icon(Icons.Default.PlayArrow, null, tint = SuccessGreen) }
+                            )
+
+                            DropdownMenuItem(
+                                text = { Text("Module Parameters & Runtime") },
+                                onClick = {
+                                    showMenu = false
+                                    showParamsDialog = true
+                                },
+                                leadingIcon = { Icon(Icons.Default.Tune, null) }
+                            )
+
                             DropdownMenuItem(
                                 text = { Text("Configure Scope Apps") },
                                 onClick = {
@@ -1075,5 +1325,141 @@ fun ModuleListItem(
                 }
             }
         )
+    }
+
+    // MODULE PARAMETERS DIALOG
+    if (showParamsDialog) {
+        ModuleParametersDialog(
+            script = script,
+            scriptManager = scriptManager,
+            fridaManager = fridaManager,
+            onDismiss = { showParamsDialog = false },
+            onRefresh = onRefresh
+        )
+    }
+
+    // TARGET APP PICKER DIALOG FOR INJECTION
+    if (showInjectAppPicker) {
+        var installedAppsList by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
+        var pickerSearchQuery by remember { mutableStateOf("") }
+
+        LaunchedEffect(Unit) {
+            installedAppsList = loadInstalledApps(context, includeSystemApps = true).sortedBy { it.label }
+        }
+
+        val filtered = remember(pickerSearchQuery, installedAppsList) {
+            if (pickerSearchQuery.isBlank()) installedAppsList
+            else installedAppsList.filter {
+                it.label.contains(pickerSearchQuery, ignoreCase = true) ||
+                it.packageName.contains(pickerSearchQuery, ignoreCase = true)
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showInjectAppPicker = false },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.PlayArrow, null, tint = SuccessGreen)
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text("Start Frida Inject", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("Select Target App for '${script.name}'", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pickerSearchQuery,
+                        onValueChange = { pickerSearchQuery = it },
+                        placeholder = { Text("Filter apps...") },
+                        leadingIcon = { Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp)) },
+                        singleLine = true,
+                        shape = ReShiftButtonShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (installedAppsList.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else {
+                        Box(modifier = Modifier.heightIn(max = 340.dp)) {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(filtered, key = { it.packageName }) { app ->
+                                    val isAssigned = app.packageName in assignedApps
+                                    ReShiftCard(
+                                        onClick = {
+                                            showInjectAppPicker = false
+                                            scriptManager.assignScriptToApp(app.packageName, script.id)
+                                            launchInject(app.packageName)
+                                            onRefresh()
+                                        },
+                                        border = if (isAssigned) BorderStroke(1.5.dp, SuccessGreen) else CardDefaults.outlinedCardBorder()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(app.label, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(app.packageName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Icon(Icons.Default.PlayArrow, contentDescription = "Inject", tint = SuccessGreen, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showInjectAppPicker = false }, shape = ReShiftButtonShape) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun OverlayToggleChip(
+    label: String,
+    active: Boolean,
+    color: Color,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = ReShiftChipShape,
+        color = if (active) color.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        border = BorderStroke(1.dp, if (active) color else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+        modifier = modifier.height(34.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) color else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 11.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                color = if (active) color else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.22.1)
 
 project("reshift_llama" C CXX)
 
-# Force maximum Release optimization even in Android Debug builds so ggml/llama.cpp never compiles at -O0.
+# Keep Debug builds debuggable for reshift_spoofer_native / reshift_asm.
+# High-perf -O3 flags are applied to Release builds and per-target for ggml/llama/reshift_llama.
 # Avoid -ffast-math so IEEE-754 -INFINITY logit masking in GBNF grammar samplers remains strictly preserved.
 set(PERF_COMMON_FLAGS "-O3 -DNDEBUG -funroll-loops -fomit-frame-pointer")
 if(ANDROID_ABI STREQUAL "arm64-v8a")
@@ -15,12 +16,9 @@ else()
     set(PERF_ARCH_FLAGS "")
 endif()
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${PERF_COMMON_FLAGS} ${PERF_ARCH_FLAGS}")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PERF_COMMON_FLAGS} ${PERF_ARCH_FLAGS} -std=c++17")
-set(CMAKE_C_FLAGS_DEBUG "${PERF_COMMON_FLAGS} ${PERF_ARCH_FLAGS}" CACHE STRING "" FORCE)
-set(CMAKE_CXX_FLAGS_DEBUG "${PERF_COMMON_FLAGS} ${PERF_ARCH_FLAGS} -std=c++17" CACHE STRING "" FORCE)
 set(CMAKE_C_FLAGS_RELEASE "${PERF_COMMON_FLAGS} ${PERF_ARCH_FLAGS}" CACHE STRING "" FORCE)
 set(CMAKE_CXX_FLAGS_RELEASE "${PERF_COMMON_FLAGS} ${PERF_ARCH_FLAGS} -std=c++17" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -std=c++17")
 
 # Allow legacy FetchContent CMakeLists (e.g. Keystone 0.9.2) on modern CMake
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
@@ -51,12 +49,11 @@ set(GGML_LLAMAFILE       ON  CACHE BOOL "enable llamafile ARM64 NEON/DotProd SGE
 
 FetchContent_MakeAvailable(llama_cpp)
 
-if(TARGET ggml)
-    target_compile_options(ggml PRIVATE -O3 -DNDEBUG -funroll-loops)
-endif()
-if(TARGET llama)
-    target_compile_options(llama PRIVATE -O3 -DNDEBUG -funroll-loops)
-endif()
+foreach(_llama_target ggml-base ggml-cpu ggml llama)
+    if(TARGET ${_llama_target})
+        target_compile_options(${_llama_target} PRIVATE -O3 -DNDEBUG -funroll-loops ${PERF_ARCH_FLAGS})
+    endif()
+endforeach()
 
 add_library(
     reshift_llama
@@ -65,7 +62,7 @@ add_library(
 )
 
 target_compile_definitions(reshift_llama PRIVATE RESHIFT_LLAMA_TAG="${RESHIFT_LLAMA_TAG}")
-target_compile_options(reshift_llama PRIVATE -O3 -DNDEBUG -funroll-loops)
+target_compile_options(reshift_llama PRIVATE -O3 -DNDEBUG -funroll-loops ${PERF_ARCH_FLAGS})
 
 find_library(
     log-lib
@@ -84,6 +81,25 @@ target_link_libraries(
     ${log-lib}
 )
 
+# ============================================================================
+# Dobby (Static Inline Hook Engine + SymbolResolver + NearBranch Trampoline)
+# Linked statically as dobby_static so no separate libdobby.so appears in /proc/self/maps.
+# ============================================================================
+
+set(DOBBY_DEBUG OFF CACHE BOOL "" FORCE)
+set(DOBBY_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+set(DOBBY_BUILD_TEST OFF CACHE BOOL "" FORCE)
+set(NearBranch ON CACHE BOOL "" FORCE)
+set(Plugin.SymbolResolver ON CACHE BOOL "" FORCE)
+set(Plugin.ImportTableReplace OFF CACHE BOOL "" FORCE)
+set(Plugin.Android.BionicLinkerUtil OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    dobby
+    URL https://github.com/jmpews/Dobby/archive/687ff827cb41cfa743d2a837c3815c19a26b4b6d.tar.gz
+)
+FetchContent_MakeAvailable(dobby)
+
 find_package(bytehook REQUIRED CONFIG)
 
 add_library(
@@ -92,9 +108,35 @@ add_library(
     spoofer-native.cpp
 )
 
+target_include_directories(reshift_spoofer_native PRIVATE
+    ${dobby_SOURCE_DIR}/include
+)
+
 target_link_libraries(
     reshift_spoofer_native
     bytehook::bytehook
+    dobby_static
+    dl
+    ${log-lib}
+)
+
+# Zero-Frida Dobby JSON Runtime Runner (loads staged .rh_<tag>.json profiles)
+add_library(
+    reshift_hook_runtime
+    SHARED
+    dobby-hook-runtime.cpp
+)
+
+target_include_directories(reshift_hook_runtime PRIVATE
+    ${dobby_SOURCE_DIR}/include
+)
+
+target_compile_options(reshift_hook_runtime PRIVATE -fvisibility=hidden -std=c++17)
+
+target_link_libraries(
+    reshift_hook_runtime
+    dobby_static
+    dl
     ${log-lib}
 )
 

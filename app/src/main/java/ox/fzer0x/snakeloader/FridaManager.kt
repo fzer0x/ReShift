@@ -621,14 +621,16 @@ class FridaManager(
                                     helpOutput.contains("frida-inject", ignoreCase = true) ||
                                     (helpOutput.contains("-s, --script") && !helpOutput.contains("-l, --load"))
 
+                val resolvedFlags = resolveLaunchFlags(packageName, scriptContent)
+
                 val flags = mutableListOf<String>()
-                if ((settings.useNoPause || !isFridaInject) && helpOutput.contains("--no-pause")) flags.add("--no-pause")
-                if (settings.useRuntimeV8 && helpOutput.contains("--runtime")) flags.add("--runtime=v8")
-                if (settings.useExceptorOff && helpOutput.contains("--exceptor")) {
+                if ((resolvedFlags.useNoPause || !isFridaInject) && helpOutput.contains("--no-pause")) flags.add("--no-pause")
+                if (resolvedFlags.useRuntimeV8 && helpOutput.contains("--runtime")) flags.add("--runtime=v8")
+                if (resolvedFlags.useExceptorOff && helpOutput.contains("--exceptor")) {
                     flags.add("--exceptor")
                     flags.add("off")
                 }
-                if (settings.useDebugLog && helpOutput.contains("--debug")) flags.add("--debug")
+                if (resolvedFlags.useDebugLog && helpOutput.contains("--debug")) flags.add("--debug")
                 if (helpOutput.contains("-e, --eternalize") || helpOutput.contains("-e") || isFridaInject) {
                     flags.add("-e")
                 }
@@ -748,10 +750,16 @@ class FridaManager(
                 val scriptFlag = if (helpOutput.contains("-l, --load")) "-l" else "-s"
                 val scriptPath = stealthConfig.getActiveScriptPath()
 
+                val resolvedFlags = resolveLaunchFlags(packageName, scriptContent)
+
                 val flags = mutableListOf<String>()
-                if ((settings.useNoPause || !isFridaInject) && helpOutput.contains("--no-pause")) flags.add("--no-pause")
-                if (settings.useRuntimeV8 && helpOutput.contains("--runtime")) flags.add("--runtime=v8")
-                if (helpOutput.contains("-e, --eternalize") || helpOutput.contains("-e") || isFridaInject) flags.add("-e")
+                if ((resolvedFlags.useNoPause || !isFridaInject) && helpOutput.contains("--no-pause")) flags.add("--no-pause")
+                if (resolvedFlags.useRuntimeV8 && helpOutput.contains("--runtime")) flags.add("--runtime=v8")
+                if (resolvedFlags.useExceptorOff && helpOutput.contains("--exceptor")) {
+                    flags.add("--exceptor")
+                    flags.add("off")
+                }
+                if (resolvedFlags.useDebugLog && helpOutput.contains("--debug")) flags.add("--debug")
 
                 val targetPid = resolveTargetPid(packageName)
                 val commandParts = mutableListOf(cliPath)
@@ -957,6 +965,58 @@ class FridaManager(
                 }
             } catch (e: Exception) {}
         }.start()
+    }
+
+    data class ResolvedLaunchFlags(
+        val useRuntimeV8: Boolean,
+        val useNoPause: Boolean,
+        val useExceptorOff: Boolean,
+        val useDebugLog: Boolean
+    )
+
+    fun resolveLaunchFlags(packageName: String, scriptContent: String = ""): ResolvedLaunchFlags {
+        val globalV8 = settings.useRuntimeV8
+        val globalNoPause = settings.useNoPause
+        val globalExceptorOff = settings.useExceptorOff
+        val globalDebug = settings.useDebugLog
+
+        val appConfig = settings.getAppLaunchConfig(packageName)
+        val appV8 = appConfig.useRuntimeV8 ?: globalV8
+        val appNoPause = appConfig.useNoPause ?: globalNoPause
+        val appExceptorOff = appConfig.useExceptorOff ?: globalExceptorOff
+        val appDebug = appConfig.useDebugLog ?: globalDebug
+
+        val assignedScripts = try {
+            ScriptManager(context).apply { initialize() }.getAssignmentsForApp(packageName)
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val moduleRequiresV8 = assignedScripts.any { it.metadata.runtime?.equals("v8", ignoreCase = true) == true } ||
+                               scriptContent.contains("@runtime v8", ignoreCase = true) ||
+                               scriptContent.contains("runtime: v8", ignoreCase = true) ||
+                               scriptContent.contains("--runtime=v8", ignoreCase = true)
+
+        val moduleRequiresQuickJS = assignedScripts.any { it.metadata.runtime?.equals("qjs", ignoreCase = true) == true || it.metadata.runtime?.equals("quickjs", ignoreCase = true) == true } ||
+                                    scriptContent.contains("@runtime qjs", ignoreCase = true)
+
+        val moduleRequiresNoPause = assignedScripts.any { it.metadata.useNoPause == true } ||
+                                    scriptContent.contains("@nopause", ignoreCase = true)
+
+        val moduleRequiresExceptorOff = assignedScripts.any { it.metadata.useExceptorOff == true } ||
+                                        scriptContent.contains("@exceptor off", ignoreCase = true)
+
+        val finalV8 = if (moduleRequiresV8) true else if (moduleRequiresQuickJS) false else appV8
+        val finalNoPause = if (moduleRequiresNoPause) true else appNoPause
+        val finalExceptorOff = if (moduleRequiresExceptorOff) true else appExceptorOff
+        val finalDebug = appDebug
+
+        return ResolvedLaunchFlags(
+            useRuntimeV8 = finalV8,
+            useNoPause = finalNoPause,
+            useExceptorOff = finalExceptorOff,
+            useDebugLog = finalDebug
+        )
     }
 
     fun executeRootCommand(command: String): String {

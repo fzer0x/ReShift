@@ -55,13 +55,62 @@ enum class GadgetSourcePreset(
     val id: String,
     val label: String,
     val githubRepo: String?,
-    val description: String
+    val description: String,
+    val fallbackTag: String? = null,
+    val fallbackAssetPrefix: String? = null,
+    val fallbackAssetExtension: String = ".so.xz"
 ) {
-    OFFICIAL("official", "Official Frida", "frida/frida", "Official frida/frida releases"),
-    FLORIDA("florida", "Florida", "Ylarod/Florida", "Anti-Frida patched (Ylarod/Florida)"),
-    STRONGR("strongr", "StrongR", "hzzheyang/strongR-frida-android", "StrongR-Frida Android builds"),
-    RUSFRIDA("rusfrida", "RusFrida", "CrackerCat/rusfrida", "RusFrida stealth builds"),
-    CUSTOM("custom", "Custom Repo/URL", null, "Custom GitHub owner/repo or direct .so/.xz/.gz URL")
+    OFFICIAL(
+        id = "official",
+        label = "Official Frida",
+        githubRepo = "frida/frida",
+        description = "Official frida/frida releases",
+        fallbackAssetPrefix = "frida-gadget",
+        fallbackAssetExtension = ".so.xz"
+    ),
+    UNDETECTED(
+        id = "undetected",
+        label = "Undetected Frida",
+        githubRepo = "zer0def/undetected-frida",
+        description = "Active anti-Frida builds (zer0def/undetected-frida)",
+        fallbackTag = "17.32.3",
+        fallbackAssetPrefix = "undetected-frida-gadget",
+        fallbackAssetExtension = ".so.xz"
+    ),
+    FLORIDA(
+        id = "florida",
+        label = "Florida",
+        githubRepo = "Ylarod/Florida",
+        description = "Anti-Frida patched (Ylarod/Florida, auto-skips empty releases)",
+        fallbackTag = "17.9.1",
+        fallbackAssetPrefix = "florida-gadget",
+        fallbackAssetExtension = ".so.gz"
+    ),
+    STRONGR(
+        id = "strongr",
+        label = "StrongR",
+        githubRepo = "hzzheyang/strongR-frida-android",
+        description = "StrongR-Frida / Hluda builds (auto-skips empty releases)",
+        fallbackTag = "16.5.6",
+        fallbackAssetPrefix = "hluda-gadget",
+        fallbackAssetExtension = ".so.gz"
+    ),
+    CUSTOM(
+        id = "custom",
+        label = "Custom Repo/URL",
+        githubRepo = null,
+        description = "Custom GitHub owner/repo or direct .so/.xz/.gz URL"
+    );
+
+    fun buildDirectFallbackAsset(abi: String, versionOverride: String? = null): Triple<String, String, String>? {
+        val repo = githubRepo ?: return null
+        val prefix = fallbackAssetPrefix ?: return null
+        val tag = versionOverride?.trim()?.takeIf { it.isNotBlank() } ?: fallbackTag ?: return null
+        val fridaArch = FridaApkPatcherEngine.abiToFridaArch(abi)
+        val fileName = "$prefix-$tag-android-$fridaArch$fallbackAssetExtension"
+        val url = "https://github.com/$repo/releases/download/$tag/$fileName"
+        return Triple(tag, fileName, url)
+    }
 }
 
 data class StealthLibPair(
@@ -836,44 +885,100 @@ object FridaApkPatcherEngine {
         else -> "arm64"
     }
 
+    private const val MAX_RELEASE_SCAN_PAGES = 3
+    private const val RELEASE_CACHE_TTL_MS = 10 * 60 * 1000L
+
+    private data class CachedRelease(val fetchedAtMs: Long, val releaseJson: JsonObject)
+    private val resolvedReleaseCache = java.util.concurrent.ConcurrentHashMap<String, CachedRelease>()
+
+    data class ResolvedGadgetAsset(
+        val tag: String,
+        val fileName: String,
+        val downloadUrl: String
+    )
+
     suspend fun fetchLatestFridaVersion(githubRepo: String = "frida/frida"): String? = withContext(Dispatchers.IO) {
-        fetchGitHubReleaseJson(githubRepo, requestedTag = null)?.get("tag_name")?.asString
+        fetchGitHubReleaseJson(githubRepo, requestedTag = null).first?.get("tag_name")?.asString
     }
 
-    private fun fetchGitHubReleaseJson(githubRepo: String, requestedTag: String?): JsonObject? {
-        val cleanRepo = githubRepo.trim().removePrefix("https://github.com/").removeSuffix("/")
-        val apiUrl = if (requestedTag.isNullOrBlank()) {
-            "https://api.github.com/repos/$cleanRepo/releases/latest"
-        } else {
-            "https://api.github.com/repos/$cleanRepo/releases/tags/${requestedTag.trim()}"
-        }
+    private fun cleanGitHubRepo(githubRepo: String): String =
+        githubRepo.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .removePrefix("github.com/")
+            .removeSuffix(".git")
+            .trim('/')
+
+    private fun fetchGitHubJson(apiUrl: String): Pair<com.google.gson.JsonElement?, Int> {
         return runCatching {
             val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                 setRequestProperty("User-Agent", "ReShift/1.3")
                 setRequestProperty("Accept", "application/vnd.github+json")
                 connectTimeout = 10000
-                readTimeout = 10000
+                readTimeout = 15000
             }
-            if (conn.responseCode == 200) {
+            val code = conn.responseCode
+            if (code == 200) {
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
-                JsonParser.parseString(body).asJsonObject
-            } else null
-        }.getOrNull()
+                JsonParser.parseString(body) to code
+            } else {
+                null to code
+            }
+        }.getOrElse { null to -1 }
+    }
+
+    private fun fetchGitHubReleaseJson(githubRepo: String, requestedTag: String?): Pair<JsonObject?, Int> {
+        val cleanRepo = cleanGitHubRepo(githubRepo)
+        if (requestedTag.isNullOrBlank()) {
+            val (el, code) = fetchGitHubJson("https://api.github.com/repos/$cleanRepo/releases/latest")
+            return (el?.takeIf { it.isJsonObject }?.asJsonObject) to code
+        }
+        val tag = requestedTag.trim()
+        val (el, code) = fetchGitHubJson("https://api.github.com/repos/$cleanRepo/releases/tags/$tag")
+        if (el != null && el.isJsonObject) return el.asJsonObject to code
+        if (code == 404) {
+            val altTag = if (tag.startsWith("v", ignoreCase = true)) tag.drop(1) else "v$tag"
+            if (altTag.isNotBlank() && altTag != tag) {
+                val (altEl, altCode) = fetchGitHubJson("https://api.github.com/repos/$cleanRepo/releases/tags/$altTag")
+                if (altEl != null && altEl.isJsonObject) return altEl.asJsonObject to altCode
+            }
+        }
+        return null to code
     }
 
     /**
-     * Matches an Android gadget asset (`frida-gadget`, `florida-gadget`, `hluda-gadget`, etc.)
-     * for [abi] inside a GitHub Release JSON payload, supporting `.so.xz`, `.so.gz`, and `.so`.
+     * Scans a list of GitHub release JSON objects and returns the first release that contains
+     * a matching Android gadget asset for [abi]. This automatically skips empty CI releases
+     * (common in `Ylarod/Florida` and `hzzheyang/strongR-frida-android`).
+     */
+    fun findFirstMatchingReleaseAsset(
+        releases: List<JsonObject>,
+        abi: String
+    ): Pair<JsonObject, ResolvedGadgetAsset>? {
+        for (release in releases) {
+            if (release.get("draft")?.asBoolean == true) continue
+            val matched = findMatchingGadgetAsset(release, abi) ?: continue
+            val tag = release.get("tag_name")?.asString?.takeIf { it.isNotBlank() } ?: "latest"
+            return release to ResolvedGadgetAsset(tag, matched.first, matched.second)
+        }
+        return null
+    }
+
+    /**
+     * Matches an Android gadget asset (`frida-gadget`, `florida-gadget`, `hluda-gadget`,
+     * `undetected-frida-gadget`, etc.) for [abi] inside a GitHub Release JSON payload,
+     * supporting `.so.xz`, `.so.gz`, and `.so`.
      */
     fun findMatchingGadgetAsset(releaseJson: JsonObject, abi: String): Pair<String, String>? {
         val assets = releaseJson.getAsJsonArray("assets") ?: return null
         val archTokens = when (abi) {
             "arm64-v8a" -> listOf("android-arm64", "android_arm64", "arm64-v8a", "arm64")
-            "armeabi-v7a" -> listOf("android-arm.", "android-arm-", "android_arm.", "armeabi-v7a", "-arm.so")
+            "armeabi-v7a" -> listOf("android-arm.", "android-arm-", "android_arm.", "android_arm-", "armeabi-v7a", "-arm.so", "_arm.so")
             "x86_64" -> listOf("android-x86_64", "android_x86_64", "x86_64")
-            "x86" -> listOf("android-x86.", "android-x86-", "android_x86.", "-x86.so")
+            "x86" -> listOf("android-x86.", "android-x86-", "android_x86.", "android_x86-", "-x86.so", "_x86.so")
             else -> listOf(abiToFridaArch(abi))
         }
+        val nonAndroidPlatforms = listOf("ios", "macos", "linux", "windows", "tvos", "watchos", "qnx", "prospero", "freebsd")
 
         val candidates = mutableListOf<Pair<String, String>>()
         for (el in assets) {
@@ -882,7 +987,11 @@ object FridaApkPatcherEngine {
             val url = obj.get("browser_download_url")?.asString ?: continue
             val lower = name.lowercase(Locale.US)
             if (!lower.contains("gadget")) continue
-            if (!lower.contains("android")) continue
+            val hasAndroidMarker = lower.contains("android") ||
+                lower.contains("arm64-v8a") ||
+                lower.contains("armeabi-v7a")
+            if (!hasAndroidMarker) continue
+            if (nonAndroidPlatforms.any { lower.contains(it) }) continue
             if (!(lower.endsWith(".so.xz") || lower.endsWith(".so.gz") || lower.endsWith(".so"))) continue
             if (abi == "armeabi-v7a" && lower.contains("arm64")) continue
             if (abi == "x86" && lower.contains("x86_64")) continue
@@ -896,13 +1005,95 @@ object FridaApkPatcherEngine {
             ?: candidates.firstOrNull()
     }
 
+    private fun resolveGitHubGadgetAsset(
+        repo: String,
+        abi: String,
+        requestedVersion: String?,
+        sourcePreset: GadgetSourcePreset,
+        onLog: (String) -> Unit
+    ): ResolvedGadgetAsset? {
+        val cleanRepo = cleanGitHubRepo(repo)
+        val trimmedVersion = requestedVersion?.trim()?.takeIf { it.isNotBlank() }
+
+        // 1. Check in-memory release cache for unversioned ("latest") lookups to avoid duplicate API hits across ABIs
+        if (trimmedVersion == null) {
+            val cached = resolvedReleaseCache[cleanRepo]
+            if (cached != null && (System.currentTimeMillis() - cached.fetchedAtMs) < RELEASE_CACHE_TTL_MS) {
+                val matched = findMatchingGadgetAsset(cached.releaseJson, abi)
+                if (matched != null) {
+                    val tag = cached.releaseJson.get("tag_name")?.asString ?: "latest"
+                    return ResolvedGadgetAsset(tag, matched.first, matched.second)
+                }
+            }
+        }
+
+        // 2. Query /releases/latest (or /releases/tags/<version>)
+        val (releaseJson, httpCode) = fetchGitHubReleaseJson(cleanRepo, trimmedVersion)
+        if (releaseJson != null) {
+            val matched = findMatchingGadgetAsset(releaseJson, abi)
+            if (matched != null) {
+                val tag = releaseJson.get("tag_name")?.asString ?: trimmedVersion ?: "latest"
+                if (trimmedVersion == null) {
+                    resolvedReleaseCache[cleanRepo] = CachedRelease(System.currentTimeMillis(), releaseJson)
+                }
+                return ResolvedGadgetAsset(tag, matched.first, matched.second)
+            }
+            if (trimmedVersion != null) {
+                val assetCount = releaseJson.getAsJsonArray("assets")?.size() ?: 0
+                onLog("WARNING: Release '$trimmedVersion' in $cleanRepo has no Android $abi gadget asset ($assetCount total assets).")
+                return null
+            }
+            val latestTag = releaseJson.get("tag_name")?.asString ?: "latest"
+            val assetCount = releaseJson.getAsJsonArray("assets")?.size() ?: 0
+            onLog("Latest release '$latestTag' in $cleanRepo has no $abi gadget ($assetCount assets); scanning older releases...")
+        } else if (httpCode == 403) {
+            onLog("WARNING: GitHub API rate limit reached (HTTP 403) while querying $cleanRepo.")
+        } else if (httpCode == 404 && trimmedVersion == null) {
+            onLog("No /releases/latest in $cleanRepo (HTTP 404); scanning releases list...")
+        } else if (httpCode != 200) {
+            onLog("WARNING: GitHub API returned HTTP $httpCode for $cleanRepo.")
+        }
+
+        // 3. For unversioned lookups, scan paginated /releases to skip empty CI releases (e.g. Florida, StrongR)
+        if (trimmedVersion == null && httpCode != 403) {
+            for (page in 1..MAX_RELEASE_SCAN_PAGES) {
+                val (el, listCode) = fetchGitHubJson(
+                    "https://api.github.com/repos/$cleanRepo/releases?per_page=100&page=$page"
+                )
+                if (listCode == 403) {
+                    onLog("WARNING: GitHub API rate limit reached (HTTP 403) on page $page.")
+                    break
+                }
+                val arr = el?.takeIf { it.isJsonArray }?.asJsonArray ?: break
+                if (arr.size() == 0) break
+
+                val releaseObjects = arr.mapNotNull { it.takeIf { item -> item.isJsonObject }?.asJsonObject }
+                val found = findFirstMatchingReleaseAsset(releaseObjects, abi)
+                if (found != null) {
+                    resolvedReleaseCache[cleanRepo] = CachedRelease(System.currentTimeMillis(), found.first)
+                    return found.second
+                }
+                if (arr.size() < 100) break
+            }
+        }
+
+        // 4. Direct release URL fallback (works even when GitHub API is rate-limited or offline on API endpoint)
+        val fallback = sourcePreset.buildDirectFallbackAsset(abi, versionOverride = trimmedVersion)
+        if (fallback != null && cleanRepo.equals(sourcePreset.githubRepo, ignoreCase = true)) {
+            onLog("Using direct release fallback for $cleanRepo (${fallback.first}): ${fallback.second}")
+            return ResolvedGadgetAsset(fallback.first, fallback.second, fallback.third)
+        }
+
+        return null
+    }
+
     /**
      * Resolves an ABI-verified `frida-gadget.so` for [abi] using:
      * 1. User-provided [customFile]
      * 2. Source- & version-scoped local app cache (`filesDir/frida_gadgets/<source>/<version>/<abi>/libfrida-gadget.so`)
      * 3. Existing installed ReShift system gadget (only when using Official Frida without a pinned version)
-     * 4. Automatic GitHub Releases (Official, Florida, StrongR, RusFrida, Custom Repo) or Direct URL download
-     *    with pure-JVM XZ / GZIP / raw `.so` handling.
+     * 4. Automatic GitHub Releases (Official, Undetected Frida, Florida, StrongR, Custom Repo) or Direct URL download
+     *    with automatic empty-release skipping and pure-JVM XZ / GZIP / raw `.so` handling.
      */
     suspend fun resolveOrDownloadGadgetForAbi(
         context: Context,
@@ -982,24 +1173,14 @@ object FridaApkPatcherEngine {
         } else {
             val repo = effectiveRepo ?: "frida/frida"
             onLog("Querying GitHub releases for $repo (${requestedVersion?.takeIf { it.isNotBlank() } ?: "latest"})...")
-            val releaseJson = fetchGitHubReleaseJson(repo, requestedVersion)
-            val matchedAsset = releaseJson?.let { findMatchingGadgetAsset(it, abi) }
-
-            if (matchedAsset != null) {
-                downloadFileName = matchedAsset.first
-                downloadUrl = matchedAsset.second
-                val tag = releaseJson.get("tag_name")?.asString ?: versionCacheKey
-                onLog("Resolved $repo ($tag) asset: $downloadFileName")
-            } else if (repo.equals("frida/frida", ignoreCase = true)) {
-                val version = requestedVersion?.takeIf { it.isNotBlank() }
-                    ?: return@withContext null.also { onLog("ERROR: Could not fetch latest Frida release version (offline?).") }
-                val fridaArch = abiToFridaArch(abi)
-                downloadFileName = "frida-gadget-$version-android-$fridaArch.so.xz"
-                downloadUrl = "https://github.com/frida/frida/releases/download/$version/$downloadFileName"
-            } else {
-                onLog("ERROR: No matching Android $abi gadget asset found in GitHub repo '$repo'.")
-                return@withContext null
-            }
+            val resolved = resolveGitHubGadgetAsset(repo, abi, requestedVersion, sourcePreset, onLog)
+                ?: run {
+                    onLog("ERROR: No matching Android $abi gadget asset found in GitHub repo '$repo'.")
+                    return@withContext null
+                }
+            downloadFileName = resolved.fileName
+            downloadUrl = resolved.downloadUrl
+            onLog("Resolved $repo (${resolved.tag}) asset: $downloadFileName")
         }
 
         val downloadedFile = File(cacheDir, downloadFileName.replace(Regex("[^A-Za-z0-9._-]"), "_"))

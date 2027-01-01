@@ -15,11 +15,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/system_properties.h>
+#include <dlfcn.h>
+#include <link.h>
 #include <android/log.h>
 #include <bytehook.h>
+#include <dobby.h>
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -27,6 +31,10 @@
 
 #ifndef O_TMPFILE
 #define O_TMPFILE 020000000
+#endif
+
+#ifndef PROC_SUPER_MAGIC
+#define PROC_SUPER_MAGIC 0x9fa0
 #endif
 
 #define LOG_TAG "ReShiftNativeSpoofer"
@@ -81,6 +89,8 @@ static uint32_t g_vk_vendor_id = 0;
 static std::mutex g_virtual_fd_mutex;
 static std::unordered_map<int, std::string> g_virtual_proc_fds;
 
+static std::atomic<uint32_t> g_memfd_seq{0};
+
 static void register_virtual_proc_fd(int fd, const std::string &original_path) {
     if (fd < 0) return;
     std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
@@ -91,6 +101,23 @@ static void unregister_virtual_proc_fd(int fd) {
     if (fd < 0) return;
     std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
     g_virtual_proc_fds.erase(fd);
+}
+
+static bool is_virtual_proc_fd(int fd) {
+    if (fd < 0) return false;
+    std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
+    return g_virtual_proc_fds.find(fd) != g_virtual_proc_fds.end();
+}
+
+static void clone_virtual_proc_fd(int oldfd, int newfd) {
+    if (newfd < 0) return;
+    std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
+    auto it = g_virtual_proc_fds.find(oldfd);
+    if (it != g_virtual_proc_fds.end()) {
+        g_virtual_proc_fds[newfd] = it->second;
+    } else if (newfd != oldfd) {
+        g_virtual_proc_fds.erase(newfd);
+    }
 }
 
 static std::optional<std::string> lookup_virtual_proc_fd_for_link(const char *path) {
@@ -530,7 +557,10 @@ static int create_filtered_proc_fd(const char *path, ProcFilterKind kind) {
 
     std::string filtered = filter_proc_content(raw, kind);
 
-    int mem_fd = static_cast<int>(syscall(__NR_memfd_create, "jit-cache", MFD_CLOEXEC));
+    char memfd_name[32];
+    uint32_t seq = g_memfd_seq.fetch_add(1, std::memory_order_relaxed);
+    snprintf(memfd_name, sizeof(memfd_name), "ashmem-%x", (static_cast<unsigned int>(getpid()) ^ (seq * 2654435761u)) & 0xFFFFu);
+    int mem_fd = static_cast<int>(syscall(__NR_memfd_create, memfd_name, MFD_CLOEXEC));
     if (mem_fd < 0) return -1;
 
     size_t written = 0;
@@ -764,6 +794,75 @@ static int hooked_close(int fd) {
     return BYTEHOOK_CALL_PREV(hooked_close, fd);
 }
 
+static int hooked_dup(int oldfd) {
+    BYTEHOOK_STACK_SCOPE();
+    int newfd = BYTEHOOK_CALL_PREV(hooked_dup, oldfd);
+    if (newfd >= 0 && g_active.load(std::memory_order_acquire)) {
+        clone_virtual_proc_fd(oldfd, newfd);
+    }
+    return newfd;
+}
+
+static int hooked_dup2(int oldfd, int newfd) {
+    BYTEHOOK_STACK_SCOPE();
+    int ret = BYTEHOOK_CALL_PREV(hooked_dup2, oldfd, newfd);
+    if (ret >= 0 && g_active.load(std::memory_order_acquire)) {
+        clone_virtual_proc_fd(oldfd, ret);
+    }
+    return ret;
+}
+
+static int hooked_dup3(int oldfd, int newfd, int flags) {
+    BYTEHOOK_STACK_SCOPE();
+    int ret = BYTEHOOK_CALL_PREV(hooked_dup3, oldfd, newfd, flags);
+    if (ret >= 0 && g_active.load(std::memory_order_acquire)) {
+        clone_virtual_proc_fd(oldfd, ret);
+    }
+    return ret;
+}
+
+static int hooked_fcntl(int fd, int cmd, ...) {
+    BYTEHOOK_STACK_SCOPE();
+    va_list ap;
+    va_start(ap, cmd);
+    long arg = va_arg(ap, long);
+    va_end(ap);
+
+    int ret = BYTEHOOK_CALL_PREV(hooked_fcntl, fd, cmd, arg);
+    if (ret >= 0 && g_active.load(std::memory_order_acquire) &&
+        (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
+        clone_virtual_proc_fd(fd, ret);
+    }
+    return ret;
+}
+
+static int hooked_fstat(int fd, struct stat *statbuf) {
+    BYTEHOOK_STACK_SCOPE();
+    int ret = BYTEHOOK_CALL_PREV(hooked_fstat, fd, statbuf);
+    if (ret == 0 && statbuf != nullptr &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed) &&
+        is_virtual_proc_fd(fd)) {
+        // Real procfs pseudo-files (/proc/self/maps, status, cpuinfo) report st_size == 0
+        statbuf->st_size = 0;
+        statbuf->st_blocks = 0;
+    }
+    return ret;
+}
+
+static int hooked_fstatfs(int fd, struct statfs *buf) {
+    BYTEHOOK_STACK_SCOPE();
+    int ret = BYTEHOOK_CALL_PREV(hooked_fstatfs, fd, buf);
+    if (ret == 0 && buf != nullptr &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed) &&
+        is_virtual_proc_fd(fd)) {
+        // Mask TMPFS_MAGIC of memfd as PROC_SUPER_MAGIC
+        buf->f_type = PROC_SUPER_MAGIC;
+    }
+    return ret;
+}
+
 // ============================================================================
 // 4. uname() Kernel String Sanitization
 // ============================================================================
@@ -804,8 +903,144 @@ static int hooked_uname(struct utsname *buf) {
 }
 
 // ============================================================================
-// Hook Registration
+// Hook Registration (Hybrid: Dobby Inline Hooks + ByteHook PLT/GOT)
 // ============================================================================
+
+struct ModuleLookupCtx {
+    const char *target_name;
+    uintptr_t base;
+};
+
+static int dl_phdr_find_module_cb(struct dl_phdr_info *info, size_t /* size */, void *data) {
+    auto *ctx = static_cast<ModuleLookupCtx *>(data);
+    if (!ctx || !ctx->target_name || !info || !info->dlpi_name) return 0;
+    if (std::strstr(info->dlpi_name, ctx->target_name) != nullptr) {
+        ctx->base = static_cast<uintptr_t>(info->dlpi_addr);
+        return 1;
+    }
+    return 0;
+}
+
+static uintptr_t find_module_base(const char *module_name) {
+    if (!module_name || module_name[0] == '\0') return 0;
+    ModuleLookupCtx ctx{module_name, 0};
+    dl_iterate_phdr(dl_phdr_find_module_cb, &ctx);
+    return ctx.base;
+}
+
+// Dobby trampoline originals for critical libc targets (avoids dlsym/internal PLT bypass)
+static void (*g_dobby_orig_prop_read_cb)(
+        const prop_info *pi,
+        void (*callback)(void *cookie, const char *name, const char *value, uint32_t serial),
+        void *cookie) = nullptr;
+static int (*g_dobby_orig_openat)(int dirfd, const char *pathname, int flags, mode_t mode) = nullptr;
+static ssize_t (*g_dobby_orig_readlinkat)(int dirfd, const char *pathname, char *buf, size_t bufsiz) = nullptr;
+static int (*g_dobby_orig_fstat)(int fd, struct stat *statbuf) = nullptr;
+static int (*g_dobby_orig_fstatfs)(int fd, struct statfs *buf) = nullptr;
+
+static void dobby_hooked_prop_read_cb(
+        const prop_info *pi,
+        void (*callback)(void *cookie, const char *name, const char *value, uint32_t serial),
+        void *cookie) {
+    if (callback != nullptr) {
+        CallbackWrapper wrapper{callback, cookie};
+        g_dobby_orig_prop_read_cb(pi, intercept_prop_cb, &wrapper);
+    } else {
+        g_dobby_orig_prop_read_cb(pi, callback, cookie);
+    }
+}
+
+static int dobby_hooked_openat(int dirfd, const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+
+    if (pathname != nullptr &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed)) {
+        std::string resolved = resolve_at_path(dirfd, pathname);
+        if (is_hidden_root_or_tool_path(resolved.c_str())) {
+            errno = ENOENT;
+            return -1;
+        }
+        if ((flags & O_ACCMODE) == O_RDONLY) {
+            ProcFilterKind kind = classify_proc_path(resolved.c_str());
+            if (kind != ProcFilterKind::NONE) {
+                int filtered_fd = create_filtered_proc_fd(resolved.c_str(), kind);
+                if (filtered_fd >= 0) {
+                    return filtered_fd;
+                }
+            }
+        }
+    }
+
+    return g_dobby_orig_openat(dirfd, pathname, flags, mode);
+}
+
+static ssize_t dobby_hooked_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
+    if (pathname != nullptr && buf != nullptr && bufsiz > 0 &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed)) {
+        std::string resolved = resolve_at_path(dirfd, pathname);
+        if (is_hidden_root_or_tool_path(resolved.c_str())) {
+            errno = ENOENT;
+            return -1;
+        }
+        auto fake_target = lookup_virtual_proc_fd_for_link(resolved.c_str());
+        if (fake_target.has_value()) {
+            size_t copyLen = std::min(fake_target->size(), bufsiz);
+            std::memcpy(buf, fake_target->data(), copyLen);
+            return static_cast<ssize_t>(copyLen);
+        }
+    }
+
+    return g_dobby_orig_readlinkat(dirfd, pathname, buf, bufsiz);
+}
+
+static int dobby_hooked_fstat(int fd, struct stat *statbuf) {
+    int ret = g_dobby_orig_fstat(fd, statbuf);
+    if (ret == 0 && statbuf != nullptr &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed) &&
+        is_virtual_proc_fd(fd)) {
+        statbuf->st_size = 0;
+        statbuf->st_blocks = 0;
+    }
+    return ret;
+}
+
+static int dobby_hooked_fstatfs(int fd, struct statfs *buf) {
+    int ret = g_dobby_orig_fstatfs(fd, buf);
+    if (ret == 0 && buf != nullptr &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed) &&
+        is_virtual_proc_fd(fd)) {
+        buf->f_type = PROC_SUPER_MAGIC;
+    }
+    return ret;
+}
+
+static bool install_dobby_hook(const char *image_name, const char *symbol, void *fake_func, void **orig_func, int &installed_count) {
+    void *target = DobbySymbolResolver(image_name, symbol);
+    if (target == nullptr) {
+        target = dlsym(RTLD_DEFAULT, symbol);
+    }
+    if (target == nullptr) {
+        LOGW("DobbySymbolResolver failed for %s!%s", image_name ? image_name : "*", symbol);
+        return false;
+    }
+    int status = DobbyHook(target, fake_func, orig_func);
+    if (status == 0) {
+        ++installed_count;
+        return true;
+    }
+    LOGW("DobbyHook failed for %s (status=%d)", symbol, status);
+    return false;
+}
 
 static void install_hook(const char *symbol, void *new_func, int &installed_count) {
     bytehook_stub_t stub = bytehook_hook_all(nullptr, symbol, new_func, nullptr, nullptr);
@@ -820,47 +1055,120 @@ static void install_native_hooks_once() {
     std::lock_guard<std::mutex> lock(g_hook_mutex);
     if (g_hooks_installed) return;
 
+    // Enable compact ARM/ARM64 near-branch trampolines (fewer overwritten prologue bytes)
+    dobby_enable_near_branch_trampoline();
+
     int initStatus = bytehook_init(BYTEHOOK_MODE_AUTOMATIC, false);
     if (initStatus != BYTEHOOK_STATUS_CODE_OK) {
         LOGE("bytehook_init failed with status: %d", initStatus);
         return;
     }
 
-    int installed = 0;
+    // Never rewrite PLT/GOT entries inside our own library or ByteHook itself
+    bytehook_add_ignore("libreshift_spoofer_native.so");
+    bytehook_add_ignore("libbytehook.so");
 
-    // 1. System properties
-    install_hook("__system_property_get", reinterpret_cast<void *>(hooked_system_property_get), installed);
-    install_hook("__system_property_read_callback", reinterpret_cast<void *>(hooked_system_property_read_callback), installed);
-    install_hook("__system_property_read", reinterpret_cast<void *>(hooked_system_property_read), installed);
+    int dobby_installed = 0;
+    int bytehook_installed = 0;
+
+    // 1. System properties (inline hook for callback to resist dlsym/internal libc bypass)
+    install_hook("__system_property_get", reinterpret_cast<void *>(hooked_system_property_get), bytehook_installed);
+    if (!install_dobby_hook("libc.so", "__system_property_read_callback",
+                            reinterpret_cast<void *>(dobby_hooked_prop_read_cb),
+                            reinterpret_cast<void **>(&g_dobby_orig_prop_read_cb),
+                            dobby_installed)) {
+        install_hook("__system_property_read_callback", reinterpret_cast<void *>(hooked_system_property_read_callback), bytehook_installed);
+    }
+    install_hook("__system_property_read", reinterpret_cast<void *>(hooked_system_property_read), bytehook_installed);
 
     // 2. Native GPU (GLES / EGL / Vulkan)
-    install_hook("glGetString", reinterpret_cast<void *>(hooked_glGetString), installed);
-    install_hook("eglQueryString", reinterpret_cast<void *>(hooked_eglQueryString), installed);
-    install_hook("vkGetPhysicalDeviceProperties", reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties), installed);
+    install_hook("glGetString", reinterpret_cast<void *>(hooked_glGetString), bytehook_installed);
+    install_hook("eglQueryString", reinterpret_cast<void *>(hooked_eglQueryString), bytehook_installed);
+    install_hook("vkGetPhysicalDeviceProperties", reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties), bytehook_installed);
 
-    // 3. /proc & Root path stealth
-    install_hook("openat", reinterpret_cast<void *>(hooked_openat), installed);
-    install_hook("open", reinterpret_cast<void *>(hooked_open), installed);
-    install_hook("fopen", reinterpret_cast<void *>(hooked_fopen), installed);
-    install_hook("access", reinterpret_cast<void *>(hooked_access), installed);
-    install_hook("faccessat", reinterpret_cast<void *>(hooked_faccessat), installed);
-    install_hook("stat", reinterpret_cast<void *>(hooked_stat), installed);
-    install_hook("lstat", reinterpret_cast<void *>(hooked_lstat), installed);
-    install_hook("fstatat", reinterpret_cast<void *>(hooked_fstatat), installed);
-    install_hook("readlink", reinterpret_cast<void *>(hooked_readlink), installed);
-    install_hook("readlinkat", reinterpret_cast<void *>(hooked_readlinkat), installed);
-    install_hook("close", reinterpret_cast<void *>(hooked_close), installed);
+    // 3. /proc & Root path stealth (Dobby inline hooks on critical libc entry points, ByteHook fallback)
+    if (!install_dobby_hook("libc.so", "openat",
+                            reinterpret_cast<void *>(dobby_hooked_openat),
+                            reinterpret_cast<void **>(&g_dobby_orig_openat),
+                            dobby_installed)) {
+        install_hook("openat", reinterpret_cast<void *>(hooked_openat), bytehook_installed);
+    }
+    install_hook("open", reinterpret_cast<void *>(hooked_open), bytehook_installed);
+    install_hook("fopen", reinterpret_cast<void *>(hooked_fopen), bytehook_installed);
+    install_hook("access", reinterpret_cast<void *>(hooked_access), bytehook_installed);
+    install_hook("faccessat", reinterpret_cast<void *>(hooked_faccessat), bytehook_installed);
+    install_hook("stat", reinterpret_cast<void *>(hooked_stat), bytehook_installed);
+    install_hook("lstat", reinterpret_cast<void *>(hooked_lstat), bytehook_installed);
+    install_hook("fstatat", reinterpret_cast<void *>(hooked_fstatat), bytehook_installed);
+    install_hook("readlink", reinterpret_cast<void *>(hooked_readlink), bytehook_installed);
+    if (!install_dobby_hook("libc.so", "readlinkat",
+                            reinterpret_cast<void *>(dobby_hooked_readlinkat),
+                            reinterpret_cast<void **>(&g_dobby_orig_readlinkat),
+                            dobby_installed)) {
+        install_hook("readlinkat", reinterpret_cast<void *>(hooked_readlinkat), bytehook_installed);
+    }
+    install_hook("close", reinterpret_cast<void *>(hooked_close), bytehook_installed);
+    install_hook("dup", reinterpret_cast<void *>(hooked_dup), bytehook_installed);
+    install_hook("dup2", reinterpret_cast<void *>(hooked_dup2), bytehook_installed);
+    install_hook("dup3", reinterpret_cast<void *>(hooked_dup3), bytehook_installed);
+    install_hook("fcntl", reinterpret_cast<void *>(hooked_fcntl), bytehook_installed);
+    if (!install_dobby_hook("libc.so", "fstat",
+                            reinterpret_cast<void *>(dobby_hooked_fstat),
+                            reinterpret_cast<void **>(&g_dobby_orig_fstat),
+                            dobby_installed)) {
+        install_hook("fstat", reinterpret_cast<void *>(hooked_fstat), bytehook_installed);
+    }
+    if (!install_dobby_hook("libc.so", "fstatfs",
+                            reinterpret_cast<void *>(dobby_hooked_fstatfs),
+                            reinterpret_cast<void **>(&g_dobby_orig_fstatfs),
+                            dobby_installed)) {
+        install_hook("fstatfs", reinterpret_cast<void *>(hooked_fstatfs), bytehook_installed);
+    }
 
     // 4. Kernel uname sanitization
-    install_hook("uname", reinterpret_cast<void *>(hooked_uname), installed);
+    install_hook("uname", reinterpret_cast<void *>(hooked_uname), bytehook_installed);
 
-    g_hooks_installed = (installed > 0);
+    g_hooks_installed = ((dobby_installed + bytehook_installed) > 0);
     if (g_hooks_installed) {
-        LOGI("Native Spoofer 2.0 installed %d ByteHook PLT/GOT hooks", installed);
+        LOGI("Native Spoofer 2.0 installed %d Dobby inline + %d ByteHook PLT/GOT hooks (Dobby %s)",
+             dobby_installed, bytehook_installed, DobbyGetVersion() ? DobbyGetVersion() : "static");
     }
 }
 
 } // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_nativeDobbyGetVersion(
+        JNIEnv *env,
+        jclass /* clazz */) {
+    const char *ver = DobbyGetVersion();
+    return env->NewStringUTF(ver ? ver : "unknown");
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_nativeDobbyPatchCode(
+        JNIEnv *env,
+        jclass /* clazz */,
+        jstring moduleName,
+        jlong rva,
+        jbyteArray patchBytes) {
+    if (!moduleName || !patchBytes || rva < 0) return JNI_FALSE;
+
+    const char *mod_cstr = env->GetStringUTFChars(moduleName, nullptr);
+    if (!mod_cstr) return JNI_FALSE;
+    uintptr_t base = find_module_base(mod_cstr);
+    env->ReleaseStringUTFChars(moduleName, mod_cstr);
+    if (base == 0) return JNI_FALSE;
+
+    jsize len = env->GetArrayLength(patchBytes);
+    if (len <= 0) return JNI_FALSE;
+    std::vector<uint8_t> buf(static_cast<size_t>(len));
+    env->GetByteArrayRegion(patchBytes, 0, len, reinterpret_cast<jbyte *>(buf.data()));
+
+    void *target = reinterpret_cast<void *>(base + static_cast<uintptr_t>(rva));
+    int rc = DobbyCodePatch(target, buf.data(), static_cast<uint32_t>(len));
+    return (rc == 0) ? JNI_TRUE : JNI_FALSE;
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_initNativeSpoofer(

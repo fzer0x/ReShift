@@ -58,7 +58,7 @@ fun ScriptEditorScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+        Column(modifier = Modifier.padding(padding).fillMaxSize().imePadding()) {
             TextField(
                 value = content,
                 onValueChange = {

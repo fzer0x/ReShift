@@ -10,6 +10,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import ox.fzer0x.snakeloader.ai.LlmPowerConfig
 import ox.fzer0x.snakeloader.security.EncryptionManager
 
+data class AppLaunchConfig(
+    val useRuntimeV8: Boolean? = null,
+    val useNoPause: Boolean? = null,
+    val useExceptorOff: Boolean? = null,
+    val useDebugLog: Boolean? = null
+)
+
 class SettingsManager(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("reshift_settings", Context.MODE_PRIVATE)
     private val encryptionAvailable: Boolean
@@ -56,6 +63,10 @@ class SettingsManager(context: Context) {
     var isFridaOverlayEnabled: Boolean
         get() = prefs.getBoolean("is_frida_overlay_enabled", false)
         set(value) = prefs.edit().putBoolean("is_frida_overlay_enabled", value).apply()
+
+    var isTrainerOverlayEnabled: Boolean
+        get() = prefs.getBoolean("is_trainer_overlay_enabled", false)
+        set(value) = prefs.edit().putBoolean("is_trainer_overlay_enabled", value).apply()
 
     var overlayTextSize: Float
         get() = prefs.getFloat("overlay_text_size", 12f)
@@ -236,6 +247,26 @@ class SettingsManager(context: Context) {
     var useDebugLog: Boolean
         get() = prefs.getBoolean("use_debug_log", false)
         set(value) = prefs.edit().putBoolean("use_debug_log", value).apply()
+
+    fun getAppLaunchConfig(packageName: String): AppLaunchConfig {
+        if (packageName.isBlank()) return AppLaunchConfig()
+        val json = prefs.getString("app_config_$packageName", null) ?: return AppLaunchConfig()
+        return try {
+            com.google.gson.Gson().fromJson(json, AppLaunchConfig::class.java) ?: AppLaunchConfig()
+        } catch (_: Exception) {
+            AppLaunchConfig()
+        }
+    }
+
+    fun setAppLaunchConfig(packageName: String, config: AppLaunchConfig) {
+        if (packageName.isBlank()) return
+        try {
+            val json = com.google.gson.Gson().toJson(config)
+            prefs.edit().putString("app_config_$packageName", json).apply()
+        } catch (e: Exception) {
+            Log.e("SettingsManager", "Failed to save app launch config for $packageName", e)
+        }
+    }
 
     var useUnixAbstractRpc: Boolean
         get() = prefs.getBoolean("use_unix_abstract_rpc", true)

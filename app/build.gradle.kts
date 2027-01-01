@@ -28,8 +28,8 @@ android {
         applicationId = "ox.fzer0x.snakeloader"
         minSdk = 29
         targetSdk = 35
-        versionCode = 130
-        versionName = "1.3.0"
+        versionCode = 131
+        versionName = "1.3.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -41,7 +41,7 @@ android {
             cmake {
                 cppFlags("-O3 -DNDEBUG -std=c++17")
                 arguments("-DCMAKE_BUILD_TYPE=Release")
-                targets("reshift_llama", "reshift_spoofer_native", "reshift_asm", "reshift_memscan")
+                targets("reshift_llama", "reshift_spoofer_native", "reshift_hook_runtime", "reshift_asm", "reshift_memscan")
             }
         }
     }

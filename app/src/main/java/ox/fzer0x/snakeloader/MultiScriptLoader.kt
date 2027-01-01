@@ -8,7 +8,9 @@ data class FridaScript(
     val name: String,
     val content: String,
     val priority: Int = 0,
-    val dependencies: List<String> = emptyList()
+    val dependencies: List<String> = emptyList(),
+    val runtime: String? = null,
+    val scriptParams: Map<String, String> = emptyMap()
 )
 
 class MultiScriptLoader(private val context: Context, private val fridaManager: FridaManager) {
@@ -92,9 +94,18 @@ class MultiScriptLoader(private val context: Context, private val fridaManager: 
             sb.append("console.log('[Snakeloader] Loading script: ${script.name}');\n")
             sb.append("(function() {\n")
             sb.append("const scriptName = '${script.name}';\n")
+            val gson = com.google.gson.Gson()
+            sb.append("const SCRIPT_PARAMS = {\n")
+            script.scriptParams.forEach { (k, v) ->
+                sb.append("  ").append(gson.toJson(k)).append(": ").append(gson.toJson(v)).append(",\n")
+            }
+            sb.append("};\n")
+            sb.append("const SCRIPT_CONFIG = {\n")
+            sb.append("  name: scriptName,\n")
+            sb.append("  runtime: ").append(gson.toJson(script.runtime ?: "default")).append("\n")
+            sb.append("};\n")
             sb.append("console.log('[Snakeloader] Registering script: ' + scriptName);\n")
-            sb.append("SCRIPT_REGISTRY.scripts[scriptName] = { name: scriptName, loaded: true, timestamp: Date.now() };\n")
-            sb.append("console.log('[Snakeloader] Script registered successfully');\n")
+            sb.append("SCRIPT_REGISTRY.scripts[scriptName] = { name: scriptName, loaded: true, params: SCRIPT_PARAMS, timestamp: Date.now() };\n")
             sb.append(script.content)
             sb.append("\n})();\n\n")
         }

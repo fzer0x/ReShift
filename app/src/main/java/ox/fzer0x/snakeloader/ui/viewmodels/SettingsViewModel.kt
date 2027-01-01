@@ -99,8 +99,19 @@ class SettingsViewModel(
         }
     }
 
-    fun rebootDevice() {
-        ShellExecutor.execute("reboot", useRoot = true)
+    fun rebootDevice(soft: Boolean = false) {
+        if (soft) {
+            rebootSoft()
+        } else {
+            val res = ShellExecutor.execute("svc power reboot", useRoot = true)
+            if (!res.isSuccess) {
+                ShellExecutor.execute("reboot", useRoot = true)
+            }
+        }
+    }
+
+    fun rebootSoft() {
+        ShellExecutor.execute("setprop ctl.restart zygote", useRoot = true)
     }
 
     fun clearInstallationLog() {

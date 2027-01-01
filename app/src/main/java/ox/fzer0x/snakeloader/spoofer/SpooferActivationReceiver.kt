@@ -19,6 +19,12 @@ class SpooferActivationReceiver : BroadcastReceiver() {
         const val EXTRA_MODEL = "extra_model"
 
         fun sendActivationBroadcast(context: Context, packageName: String, profile: DeviceProfile) {
+            // SpooferActivationReceiver requires signature permission PERMISSION_SPOOFER_IPC.
+            // Cross-app callers running inside a hooked target process lack ReShift's signature
+            // and would trigger a SecurityException; skip broadcast from untrusted UIDs cleanly.
+            if (context.packageName != "ox.fzer0x.snakeloader" && android.os.Process.myUid() != 0) {
+                return
+            }
             try {
                 val intent = Intent(ACTION_VECTOR_ACTIVATED).apply {
                     setPackage("ox.fzer0x.snakeloader")

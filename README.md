@@ -73,7 +73,7 @@ Static and dynamic bytecode/native binary inspection:
 ### 🌐 Frida CodeShare Browser & Script Hub
 Discover, preview, and import community & built-in Frida scripts effortlessly:
 - **Upgraded CodeShare Browser**: Powered by the official Frida CodeShare JSON API with 5-minute caching, full script descriptions, **`Latest` / `Popular` / `A–Z`** sorting, one-tap topic filters (`Android`, `SSL Pinning`, `Root / JB`, `Crypto`, `Flutter`, `iOS`), server-side **deep source-code search**, `Imported` badges, and rich monospace code previews.
-- **Unified Built-in Module Catalog**: Curated development and game modules (including updated **RP GRAND MOBILE** support) managed via `AssetScriptResolver`.
+- **Unified Built-in Module Catalog**: Curated development and game modules, featuring the extensive **[Frida-Toolkit](https://github.com/Ishanoshada/Frida-Toolkit)** collection by [@Ishanoshada](https://github.com/Ishanoshada) (860+ instrumentation scripts across 28 categories).
 
 ---
 
@@ -114,6 +114,18 @@ Built for stability on modern Android versions including **Android 16+**:
 ## 📋 Changelog
 
 See the full version history and technical release notes in **[CHANGELOG.md](CHANGELOG.md)**.
+
+---
+
+## 🤝 Credits & Acknowledgements
+
+Special thanks to the open-source security research community and project authors whose work powers ReShift:
+- **[Frida-Toolkit](https://github.com/Ishanoshada/Frida-Toolkit)** by [@Ishanoshada](https://github.com/Ishanoshada) – For the comprehensive collection of 860+ Android, iOS, Windows, and cross-platform Frida instrumentation scripts integrated into ReShift's built-in module library (`FRIDA-TOOLKIT by Ishanoshada`).
+- **[Frida](https://github.com/frida/frida)** by Ole André Vadla Ravnås – Dynamic instrumentation toolkit.
+- **[Dobby](https://github.com/jmpews/Dobby)** by [@jmpews](https://github.com/jmpews) – Multi-platform lightweight inline hooking engine.
+- **[Capstone Engine](https://github.com/capstone-engine/capstone)** & **[Keystone Engine](https://github.com/keystone-engine/keystone)** by Nguyen Anh Quynh – Disassembly and assembly frameworks.
+- **[llama.cpp](https://github.com/ggerganov/llama.cpp)** by Georgi Gerganov – High-performance C++ LLM inference engine for on-device GGUF execution.
+- **[ByteHook](https://github.com/bytedance/bhook)** by ByteDance – High-performance Android PLT/GOT hook library.
 
 ---
 

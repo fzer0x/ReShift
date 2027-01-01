@@ -175,7 +175,7 @@ class MainActivity : ComponentActivity() {
 
 
                 LaunchedEffect(Unit) {
-                    if ((settingsManager.isOverlayEnabled || settingsManager.isLogcatOverlayEnabled) && Settings.canDrawOverlays(this@MainActivity)) {
+                    if ((settingsManager.isOverlayEnabled || settingsManager.isLogcatOverlayEnabled || settingsManager.isFridaOverlayEnabled || settingsManager.isTrainerOverlayEnabled) && Settings.canDrawOverlays(this@MainActivity)) {
                         runCatching {
                             val overlayIntent = Intent(this@MainActivity, OverlayService::class.java)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

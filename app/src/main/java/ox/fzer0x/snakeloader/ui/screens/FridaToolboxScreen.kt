@@ -1,7 +1,6 @@
 package ox.fzer0x.snakeloader.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -22,19 +21,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import ox.fzer0x.snakeloader.FridaManager
 import ox.fzer0x.snakeloader.ScriptManager
-import ox.fzer0x.snakeloader.ui.components.HelpInfoButton
 import ox.fzer0x.snakeloader.ui.components.ReShiftButtonShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftCard
 import ox.fzer0x.snakeloader.ui.components.ReShiftChipShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftDialogShape
-import ox.fzer0x.snakeloader.ui.components.ReShiftHelpTopics
 import ox.fzer0x.snakeloader.ui.components.ReShiftTopAppBar
 import ox.fzer0x.snakeloader.ui.components.SectionHeader
 import ox.fzer0x.snakeloader.ui.components.StatusBadge
@@ -44,7 +40,7 @@ import ox.fzer0x.snakeloader.ui.viewmodels.DumperEngine
 import ox.fzer0x.snakeloader.ui.viewmodels.ProcessViewModel
 import ox.fzer0x.snakeloader.ui.viewmodels.ShellViewModel
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FridaToolboxScreen(
     fridaManager: FridaManager,
@@ -73,7 +69,6 @@ fun FridaToolboxScreen(
 
     var isSelinuxPermissive by remember { mutableStateOf(false) }
     var isPtraceScopeDisabled by remember { mutableStateOf(false) }
-    var isYamaSupported by remember { mutableStateOf(true) }
     var isStealthModeEnabled by remember { mutableStateOf(false) }
     var isFridaRunning by remember { mutableStateOf(false) }
     var runningBinary by remember { mutableStateOf("none") }
@@ -85,7 +80,6 @@ fun FridaToolboxScreen(
             val status = fridaManager.getFridaStatus()
             isSelinuxPermissive = status["selinux_permissive"] as? Boolean ?: false
             isPtraceScopeDisabled = status["ptrace_scope_disabled"] as? Boolean ?: false
-            isYamaSupported = fridaManager.isYamaSupported()
             isStealthModeEnabled = status["stealth_enabled"] as? Boolean ?: false
             isFridaRunning = fridaManager.isFridaServerRunning()
             runningBinary = fridaManager.getRunningFridaBinary()
@@ -117,14 +111,14 @@ fun FridaToolboxScreen(
             modifier = Modifier
                 .padding(padding)
                 .fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // SECTION 1: FRIDA ENGINE CONTROL
+            // DASHBOARD: FRIDA ENGINE & SYSTEM STATUS
             item {
-                SectionHeader("Frida Engine Control")
                 ReShiftCard {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        // HEADER STATUS ROW
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -143,14 +137,14 @@ fun FridaToolboxScreen(
                                 Column {
                                     val modeTitle = when (selectedBinary) {
                                         "inject" -> if (isFridaRunning) "Frida Inject Active" else "Frida Inject Stopped"
-                                        "cli" -> if (isFridaRunning) "Frida RPC (CLI) Active" else "Frida RPC (CLI) Stopped"
+                                        "cli" -> if (isFridaRunning) "Frida RPC Active" else "Frida RPC Stopped"
                                         "gadget" -> if (isFridaRunning) "Frida Gadget Active" else "Frida Gadget Stopped"
                                         "auto" -> if (isFridaRunning) "Frida Engine Active" else "Frida Engine Stopped"
                                         else -> if (isFridaRunning) "Frida Server Active" else "Frida Server Stopped"
                                     }
                                     Text(
                                         text = modeTitle,
-                                        style = MaterialTheme.typography.titleMedium,
+                                        style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
@@ -158,14 +152,14 @@ fun FridaToolboxScreen(
                                             val activeMode = if (selectedBinary != "auto") selectedBinary else runningBinary
                                             val modeName = when (activeMode) {
                                                 "inject" -> "Inject Mode"
-                                                "cli" -> "RPC (CLI) Mode"
-                                                "gadget" -> "Zygisk (Gadget) Mode"
+                                                "cli" -> "RPC Mode"
+                                                "gadget" -> "Zygisk Gadget"
                                                 "server" -> "Server Mode"
-                                                else -> "Auto Strategy"
+                                                else -> "Auto Mode"
                                             }
                                             if (fridaVersion.isNotEmpty()) "$modeName • v$fridaVersion" else modeName
                                         } else "Engine offline",
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
@@ -175,111 +169,44 @@ fun FridaToolboxScreen(
                                 text = if (isFridaRunning) {
                                     val badgeText = if (selectedBinary != "auto") selectedBinary.uppercase() else runningBinary.uppercase()
                                     if (badgeText != "NONE") badgeText else "ACTIVE"
-                                } else "STOPPED",
+                                } else "OFFLINE",
                                 color = if (isFridaRunning) SuccessGreen else MaterialTheme.colorScheme.error
                             )
                         }
 
-                        Spacer(Modifier.height(14.dp))
+                        Spacer(Modifier.height(10.dp))
 
+                        // SCROLLABLE STRATEGY SELECTION CHIPS (FULL UNTRUNCATED TEXT)
                         if (!isBeginnerMode) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Execution Mode Strategy",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                val binaries = listOf(
+                                    "auto" to "Auto Strategy",
+                                    "server" to "Server",
+                                    "inject" to "Inject",
+                                    "cli" to "RPC (CLI)",
+                                    "gadget" to "Zygisk (Gadget)"
                                 )
-                                HelpInfoButton(topic = ReShiftHelpTopics.ExecutionMode)
-                            }
-                            Text(
-                                text = "Recommended for beginners: Auto",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.outline
-                            )
-                            Spacer(Modifier.height(8.dp))
-
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(binaries) { (key, label) ->
                                     BinaryChoiceChip(
-                                        label = "Auto",
-                                        selected = selectedBinary == "auto",
+                                        label = label,
+                                        selected = selectedBinary == key,
                                         onClick = {
-                                            selectedBinary = "auto"
-                                            fridaManager.selectedFridaBinary = "auto"
+                                            selectedBinary = key
+                                            fridaManager.selectedFridaBinary = key
                                             refreshSettings()
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    BinaryChoiceChip(
-                                        label = "Server",
-                                        selected = selectedBinary == "server",
-                                        onClick = {
-                                            selectedBinary = "server"
-                                            fridaManager.selectedFridaBinary = "server"
-                                            refreshSettings()
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    BinaryChoiceChip(
-                                        label = "Inject",
-                                        selected = selectedBinary == "inject",
-                                        onClick = {
-                                            selectedBinary = "inject"
-                                            fridaManager.selectedFridaBinary = "inject"
-                                            refreshSettings()
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    BinaryChoiceChip(
-                                        label = "RPC (CLI)",
-                                        selected = selectedBinary == "cli",
-                                        onClick = {
-                                            selectedBinary = "cli"
-                                            fridaManager.selectedFridaBinary = "cli"
-                                            refreshSettings()
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    BinaryChoiceChip(
-                                        label = "Zygisk (Gadget)",
-                                        selected = selectedBinary == "gadget",
-                                        onClick = {
-                                            selectedBinary = "gadget"
-                                            fridaManager.selectedFridaBinary = "gadget"
-                                            refreshSettings()
-                                        },
-                                        modifier = Modifier.weight(1f)
+                                        }
                                     )
                                 }
                             }
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(Icons.Default.CheckCircle, null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = "Automatic mode active (recommended)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                HelpInfoButton(topic = ReShiftHelpTopics.ExecutionMode)
-                            }
+                            Spacer(Modifier.height(10.dp))
                         }
 
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 14.dp),
-                            thickness = 0.5.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // ENGINE START / STOP BUTTONS
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
                                     scope.launch {
@@ -288,12 +215,13 @@ fun FridaToolboxScreen(
                                         snackbarHostState.showSnackbar(if (success) "Frida Server started" else "Failed to start server")
                                     }
                                 },
-                                modifier = Modifier.weight(1f),
-                                shape = ReShiftButtonShape
+                                modifier = Modifier.weight(1f).height(36.dp),
+                                shape = ReShiftChipShape,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                             ) {
-                                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Start Server", fontWeight = FontWeight.Bold)
+                                Text("Start Engine", fontSize = 12.sp, fontWeight = FontWeight.Bold, softWrap = false)
                             }
 
                             OutlinedButton(
@@ -302,82 +230,74 @@ fun FridaToolboxScreen(
                                     refreshSettings()
                                     scope.launch { snackbarHostState.showSnackbar("Frida Engine stopped & cleaned") }
                                 },
-                                modifier = Modifier.weight(1f),
-                                shape = ReShiftButtonShape,
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                modifier = Modifier.weight(1f).height(36.dp),
+                                shape = ReShiftChipShape,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                             ) {
-                                Icon(Icons.Default.Stop, null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.Stop, null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Stop Engine", fontWeight = FontWeight.Bold)
+                                Text("Stop Engine", fontSize = 12.sp, fontWeight = FontWeight.Bold, softWrap = false)
+                            }
+                        }
+
+                        // COMPACT SYSTEM SECURITY BAR
+                        if (!isBeginnerMode) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CompactSecurityBadge(
+                                    label = "SELinux: " + if (isSelinuxPermissive) "Permissive" else "Enforcing",
+                                    color = if (isSelinuxPermissive) WarningOrange else SuccessGreen,
+                                    onClick = {
+                                        scope.launch {
+                                            val target = !isSelinuxPermissive
+                                            fridaManager.setSelinuxPermissive(target)
+                                            refreshSettings()
+                                            snackbarHostState.showSnackbar("SELinux set to ${if (target) "Permissive" else "Enforcing"}")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                CompactSecurityBadge(
+                                    label = "Ptrace: " + if (isPtraceScopeDisabled) "Disabled" else "Restricted",
+                                    color = if (isPtraceScopeDisabled) SuccessGreen else WarningOrange,
+                                    onClick = {
+                                        scope.launch {
+                                            if (isPtraceScopeDisabled) fridaManager.enablePtraceScope() else fridaManager.disablePtraceScope()
+                                            refreshSettings()
+                                            snackbarHostState.showSnackbar("Ptrace scope updated")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                CompactSecurityBadge(
+                                    label = "Stealth: " + if (isStealthModeEnabled) "Active" else "Off",
+                                    color = if (isStealthModeEnabled) SuccessGreen else MaterialTheme.colorScheme.outline,
+                                    onClick = null,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // SECTION 2: SYSTEM ENVIRONMENT & SECURITY (Expert Mode)
-            if (!isBeginnerMode) {
+            // REVERSE ENGINEERING & DUMPERS
             item {
-                SectionHeader("System Security & Environment")
-                ReShiftCard {
-                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                        SecuritySettingRow(
-                            title = "SELinux Mode",
-                            subtitle = if (isSelinuxPermissive) "Permissive (Kernel security hooks bypassed)" else "Enforcing (Standard system security active)",
-                            value = if (isSelinuxPermissive) "Permissive" else "Enforcing",
-                            color = if (isSelinuxPermissive) WarningOrange else SuccessGreen,
-                            icon = if (isSelinuxPermissive) Icons.Default.LockOpen else Icons.Default.Security,
-                            onClick = {
-                                scope.launch {
-                                    val target = !isSelinuxPermissive
-                                    fridaManager.setSelinuxPermissive(target)
-                                    refreshSettings()
-                                    snackbarHostState.showSnackbar("SELinux set to ${if (target) "Permissive" else "Enforcing"}")
-                                }
-                            }
-                        )
-
-                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                        SecuritySettingRow(
-                            title = "Ptrace Scope",
-                            subtitle = if (isPtraceScopeDisabled) "Disabled (Process memory attachment permitted)" else "Restricted (YAMA ptrace restriction enabled)",
-                            value = if (isPtraceScopeDisabled) "Disabled" else "Restricted",
-                            color = if (isPtraceScopeDisabled) SuccessGreen else WarningOrange,
-                            icon = Icons.Default.Visibility,
-                            onClick = {
-                                scope.launch {
-                                    if (isPtraceScopeDisabled) {
-                                        fridaManager.enablePtraceScope()
-                                    } else {
-                                        fridaManager.disablePtraceScope()
-                                    }
-                                    refreshSettings()
-                                    snackbarHostState.showSnackbar("Ptrace scope updated")
-                                }
-                            }
-                        )
-
-                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                        SecuritySettingRow(
-                            title = "Stealth Engine Mode",
-                            subtitle = if (isStealthModeEnabled) "Active (Anti-detection & binary cloak active)" else "Default (Standard Frida binary signature)",
-                            value = if (isStealthModeEnabled) "Active" else "Default",
-                            color = if (isStealthModeEnabled) SuccessGreen else MaterialTheme.colorScheme.outline,
-                            icon = if (isStealthModeEnabled) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            onClick = null
-                        )
-                    }
-                }
-            }
-            }
-
-            // SECTION 3: CORE ANALYSIS & INSTRUMENTATION TOOLS
-            item {
-                SectionHeader("Instrumentation & Analysis Tools")
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionHeader("RE & Metadata Dumpers")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GridActionCard(
                             title = "Il2Cpp Dumper",
                             subtitle = "Unity Metadata & Classes",
@@ -395,33 +315,50 @@ fun FridaToolboxScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GridActionCard(
                             title = "Memory Inspector",
-                            subtitle = "AOB Scanner & Code Patcher",
+                            subtitle = "AOB Scan & Code Patcher",
                             icon = Icons.Default.Memory,
                             color = MaterialTheme.colorScheme.secondary,
                             onClick = { onNavigateToMemoryInspector?.invoke() },
                             modifier = Modifier.weight(1f)
                         )
                         GridActionCard(
-                            title = "Code Flow Stalker",
-                            subtitle = "Instruction Execution Tracer",
-                            icon = Icons.Default.Timeline,
-                            color = SuccessGreen,
-                            onClick = { onNavigateToStalker?.invoke() },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        GridActionCard(
                             title = "DEX & ELF Inspector",
-                            subtitle = "Ghidra / Radare2 Decompiler",
+                            subtitle = "Decompiler & Disassembler",
                             icon = Icons.Default.Code,
                             color = MaterialTheme.colorScheme.tertiary,
                             onClick = { onNavigateToDexDecompiler?.invoke() },
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+
+            // DYNAMIC ANALYSIS & INSTRUMENTATION
+            item {
+                SectionHeader("Dynamic Analysis & Instrumentation")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GridActionCard(
+                            title = "Code Flow Stalker",
+                            subtitle = "Execution Instruction Tracer",
+                            icon = Icons.Default.Timeline,
+                            color = SuccessGreen,
+                            onClick = { onNavigateToStalker?.invoke() },
+                            modifier = Modifier.weight(1f)
+                        )
+                        GridActionCard(
+                            title = "Frida APK Patcher",
+                            subtitle = "Embed Gadget into APK",
+                            icon = Icons.Default.Build,
+                            color = WarningOrange,
+                            onClick = { onNavigateToFridaPatcher?.invoke() },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GridActionCard(
                             title = "Hardware Spoofer",
                             subtitle = "Fingerprint Anonymizer",
@@ -430,23 +367,22 @@ fun FridaToolboxScreen(
                             onClick = { onNavigateToDeviceSpoofer?.invoke() },
                             modifier = Modifier.weight(1f)
                         )
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        GridActionCard(
-                            title = "Frida APK Patcher",
-                            subtitle = "Embed Gadget into .APK",
-                            icon = Icons.Default.Build,
-                            color = WarningOrange,
-                            onClick = { onNavigateToFridaPatcher?.invoke() },
-                            modifier = Modifier.weight(1f)
-                        )
                         if (!isBeginnerMode) {
                             GridActionCard(
                                 title = "Advanced Config",
-                                subtitle = "Runtime & Toolchain",
+                                subtitle = "Runtime Options & Hooks",
                                 icon = Icons.Default.SettingsSuggest,
                                 color = MaterialTheme.colorScheme.secondary,
                                 onClick = { onNavigateToAdvancedFrida?.invoke("com.example.app") },
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            GridActionCard(
+                                title = "Expert Mode",
+                                subtitle = "Enable Root & Shell Tools",
+                                icon = Icons.Default.Tune,
+                                color = MaterialTheme.colorScheme.primary,
+                                onClick = { fridaManager.settings.isBeginnerMode = false },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -454,50 +390,43 @@ fun FridaToolboxScreen(
                 }
             }
 
-            // SECTION 4: POWER UTILITIES & SYSTEM ACTIONS
-            if (isBeginnerMode) {
+            // POWER UTILITIES & SYSTEM TOOLS
+            if (!isBeginnerMode) {
                 item {
-                    OutlinedButton(
-                        onClick = { fridaManager.settings.isBeginnerMode = false },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = ReShiftButtonShape
-                    ) {
-                        Icon(Icons.Default.Tune, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Switch to Expert Mode for SELinux, Shell & Process Tools", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    SectionHeader("System Tools & Root Utilities")
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ToolboxTileCard(
+                                title = "Process Manager",
+                                subtitle = "Apps & .so Libraries",
+                                icon = Icons.AutoMirrored.Filled.List,
+                                onClick = {
+                                    processViewModel.refreshProcesses()
+                                    showProcessDialog = true
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ToolboxTileCard(
+                                title = "Root Terminal",
+                                subtitle = "Interactive Shell",
+                                icon = Icons.Outlined.Terminal,
+                                onClick = { showShellDialog = true },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ToolboxTileCard(
+                                title = "Flush Logcat",
+                                subtitle = "Clear Buffers",
+                                icon = Icons.Default.DeleteSweep,
+                                onClick = {
+                                    fridaManager.executeRootCommand("logcat -c")
+                                    scope.launch { snackbarHostState.showSnackbar("Logcat cleared") }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        PowerControlCard(fridaManager = fridaManager)
                     }
                 }
-            } else {
-            item {
-                SectionHeader("Power Utilities & Actions")
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ToolboxActionRow(
-                        title = "Process & Module Manager",
-                        description = "Inspect running apps & loaded .so libraries",
-                        icon = Icons.AutoMirrored.Filled.List,
-                        onClick = {
-                            processViewModel.refreshProcesses()
-                            showProcessDialog = true
-                        }
-                    )
-                    ToolboxActionRow(
-                        title = "Interactive Root Shell",
-                        description = "Execute su terminal commands with live output",
-                        icon = Icons.Outlined.Terminal,
-                        onClick = { showShellDialog = true }
-                    )
-                    ToolboxActionRow(
-                        title = "Flush Logcat Logs",
-                        description = "Clear Android logcat buffers",
-                        icon = Icons.Default.DeleteSweep,
-                        onClick = {
-                            fridaManager.executeRootCommand("logcat -c")
-                            scope.launch { snackbarHostState.showSnackbar("Logcat cleared") }
-                        }
-                    )
-                    PowerControlCard(fridaManager = fridaManager)
-                }
-            }
             }
         }
 
@@ -508,9 +437,9 @@ fun FridaToolboxScreen(
                 if (processSearchQuery.isEmpty()) {
                     processViewModel.runningProcesses
                 } else {
-                    processViewModel.runningProcesses.filter {
-                        it.first.contains(processSearchQuery, ignoreCase = true) ||
-                        it.second.toString().contains(processSearchQuery)
+                    processViewModel.runningProcesses.filter { (pkg, pid) ->
+                        pkg.contains(processSearchQuery, ignoreCase = true) ||
+                        pid.toString().contains(processSearchQuery)
                     }
                 }
             }
@@ -551,25 +480,25 @@ fun FridaToolboxScreen(
                                 }
                             } else {
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(filteredProcesses) { proc ->
+                                    items(filteredProcesses) { (pkg, pid) ->
                                         ReShiftCard {
                                             Row(
                                                 modifier = Modifier.padding(10.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Text(proc.first, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium, maxLines = 2, lineHeight = 18.sp)
-                                                    Text("PID: ${proc.second}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    Text(pkg, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium, maxLines = 2, lineHeight = 18.sp)
+                                                    Text("PID: $pid", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 }
                                                 IconButton(onClick = {
-                                                    selectedPidForModules = proc.second.toString()
-                                                    selectedProcessName = proc.first
+                                                    selectedPidForModules = pid.toString()
+                                                    selectedProcessName = pkg
                                                     showModulesDialog = true
-                                                    processViewModel.loadModules(proc.second)
+                                                    processViewModel.loadModules(pid)
                                                 }) {
                                                     Icon(Icons.Default.Inventory, "View Loaded SO Modules", tint = MaterialTheme.colorScheme.primary)
                                                 }
-                                                IconButton(onClick = { processViewModel.killProcess(proc.first) }) {
+                                                IconButton(onClick = { processViewModel.killProcess(pkg) }) {
                                                     Icon(Icons.Default.Close, "Terminate App", tint = MaterialTheme.colorScheme.error)
                                                 }
                                             }
@@ -742,47 +671,29 @@ fun FridaToolboxScreen(
 }
 
 @Composable
-fun SecuritySettingRow(
-    title: String,
-    subtitle: String,
-    value: String,
+fun CompactSecurityBadge(
+    label: String,
     color: Color,
-    icon: ImageVector,
-    onClick: (() -> Unit)? = null
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-            .padding(vertical = 12.dp, horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        onClick = onClick ?: {},
+        enabled = onClick != null,
+        color = color.copy(alpha = 0.12f),
+        shape = ReShiftChipShape,
+        modifier = modifier.height(28.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .background(color.copy(alpha = 0.12f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(20.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
             Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 11.sp,
-                lineHeight = 15.sp
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = color,
+                softWrap = false
             )
         }
-        Spacer(Modifier.width(8.dp))
-        StatusBadge(text = value, color = color)
     }
 }
 
@@ -792,12 +703,18 @@ fun BinaryChoiceChip(label: String, selected: Boolean, onClick: () -> Unit, modi
         selected = selected,
         onClick = onClick,
         shape = ReShiftChipShape,
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.height(36.dp)
+        modifier = modifier.height(30.dp)
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                softWrap = false
+            )
         }
     }
 }
@@ -819,7 +736,7 @@ fun GridActionCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp)
+                .padding(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -828,92 +745,96 @@ fun GridActionCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(32.dp)
                         .background(color.copy(alpha = 0.14f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
+                    Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(18.dp))
                 }
 
                 if (badgeText != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.primary,
-                        shape = RoundedCornerShape(6.dp)
+                        shape = RoundedCornerShape(4.dp)
                     ) {
                         Text(
                             text = badgeText,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Black,
                             color = MaterialTheme.colorScheme.onPrimary,
-                            fontSize = 9.sp,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            fontSize = 8.sp,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(12.dp))
+
+            Spacer(Modifier.height(8.dp))
+
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
-                lineHeight = 19.sp,
-                maxLines = 2
+                fontSize = 12.sp,
+                lineHeight = 15.sp,
+                maxLines = 2,
+                softWrap = true
             )
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-                maxLines = 2
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                maxLines = 2,
+                softWrap = true
             )
         }
     }
 }
 
 @Composable
-fun ToolboxActionRow(
+fun ToolboxTileCard(
     title: String,
-    description: String,
+    subtitle: String,
     icon: ImageVector,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    ReShiftCard(onClick = onClick) {
-        Row(
+    ReShiftCard(
+        onClick = onClick,
+        modifier = modifier
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-            }
-            Spacer(Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                softWrap = true
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 8.5.sp,
+                lineHeight = 11.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                softWrap = true
+            )
         }
     }
 }
@@ -921,14 +842,14 @@ fun ToolboxActionRow(
 @Composable
 fun PowerControlCard(fridaManager: FridaManager) {
     ReShiftCard {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(10.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(30.dp)
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
@@ -936,244 +857,57 @@ fun PowerControlCard(fridaManager: FridaManager) {
                         Icons.Default.PowerSettingsNew,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         "Device Power Control",
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
+                        fontSize = 12.sp
                     )
-                    Spacer(Modifier.height(2.dp))
                     Text(
                         "Reboot System, Bootloader or Recovery",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 12.sp
+                        fontSize = 10.sp
                     )
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(8.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedButton(
                     onClick = { fridaManager.executeRootCommand("reboot") },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(32.dp),
                     shape = ReShiftChipShape,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp)
                 ) {
-                    Icon(Icons.Default.RestartAlt, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Reboot", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Icon(Icons.Default.RestartAlt, null, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("Reboot", fontSize = 10.sp, fontWeight = FontWeight.Bold, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = { fridaManager.executeRootCommand("reboot bootloader") },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(32.dp),
                     shape = ReShiftChipShape,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp)
                 ) {
-                    Text("Bootloader", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("Bootloader", fontSize = 10.sp, fontWeight = FontWeight.Bold, softWrap = false)
                 }
                 OutlinedButton(
                     onClick = { fridaManager.executeRootCommand("reboot recovery") },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(32.dp),
                     shape = ReShiftChipShape,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp)
                 ) {
-                    Text("Recovery", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-    }
-}
-
-@Preview(showBackground = true)
-@Composable
-fun FridaToolboxPreview() {
-    MaterialTheme {
-        Surface(modifier = Modifier.fillMaxSize()) {
-            LazyColumn(
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                item {
-                    SectionHeader("Frida Engine Control")
-                    ReShiftCard {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(10.dp)
-                                            .background(SuccessGreen, CircleShape)
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Column {
-                                        Text(
-                                            text = "Frida Server Active",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "Inject Mode • v16.1.4",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-
-                                StatusBadge(text = "INJECT", color = SuccessGreen)
-                            }
-
-                            Spacer(Modifier.height(14.dp))
-
-                            Text(
-                                text = "Execution Mode Strategy",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(Modifier.height(8.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                BinaryChoiceChip(label = "Auto", selected = false, onClick = {}, modifier = Modifier.weight(1f))
-                                BinaryChoiceChip(label = "RPC (CLI)", selected = false, onClick = {}, modifier = Modifier.weight(1f))
-                                BinaryChoiceChip(label = "Inject", selected = true, onClick = {}, modifier = Modifier.weight(1f))
-                            }
-
-                            HorizontalDivider(
-                                modifier = Modifier.padding(vertical = 14.dp),
-                                thickness = 0.5.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Button(
-                                    onClick = {},
-                                    modifier = Modifier.weight(1f),
-                                    shape = ReShiftButtonShape
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Start Server", fontWeight = FontWeight.Bold)
-                                }
-
-                                OutlinedButton(
-                                    onClick = {},
-                                    modifier = Modifier.weight(1f),
-                                    shape = ReShiftButtonShape,
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                ) {
-                                    Icon(Icons.Default.Stop, null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Stop Engine", fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                item {
-                    SectionHeader("System Security & Environment")
-                    ReShiftCard {
-                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                            SecuritySettingRow(
-                                title = "SELinux Mode",
-                                subtitle = "Permissive (Kernel security hooks bypassed)",
-                                value = "Permissive",
-                                color = WarningOrange,
-                                icon = Icons.Default.LockOpen,
-                                onClick = {}
-                            )
-                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                            SecuritySettingRow(
-                                title = "Ptrace Scope",
-                                subtitle = "Disabled (Process memory attachment permitted)",
-                                value = "Disabled",
-                                color = SuccessGreen,
-                                icon = Icons.Default.Visibility,
-                                onClick = {}
-                            )
-                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                            SecuritySettingRow(
-                                title = "Stealth Engine Mode",
-                                subtitle = "Default (Standard Frida binary signature)",
-                                value = "Default",
-                                color = MaterialTheme.colorScheme.outline,
-                                icon = Icons.Default.Visibility,
-                                onClick = null
-                            )
-                        }
-                    }
-                }
-
-                item {
-                    SectionHeader("Instrumentation & Analysis Tools")
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            GridActionCard(
-                                title = "Il2Cpp Dumper",
-                                subtitle = "Unity Metadata & Classes",
-                                icon = Icons.Default.Inventory2,
-                                color = SuccessGreen,
-                                onClick = {},
-                                modifier = Modifier.weight(1f)
-                            )
-                            GridActionCard(
-                                title = "UE4 Dumper",
-                                subtitle = "Unreal Engine 4/5 SDK",
-                                icon = Icons.Default.ViewInAr,
-                                color = WarningOrange,
-                                onClick = {},
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            GridActionCard(
-                                title = "DEX & ELF Inspector",
-                                subtitle = "Ghidra / Radare2 Decompiler",
-                                icon = Icons.Default.Code,
-                                color = MaterialTheme.colorScheme.tertiary,
-                                onClick = {},
-                                modifier = Modifier.weight(1f)
-                            )
-                            GridActionCard(
-                                title = "Hardware Spoofer",
-                                subtitle = "Fingerprint Anonymizer",
-                                icon = Icons.Default.PhoneAndroid,
-                                color = MaterialTheme.colorScheme.primary,
-                                onClick = {},
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            GridActionCard(
-                                title = "Advanced Config",
-                                subtitle = "Runtime Options, Environment & Frida Toolchain",
-                                icon = Icons.Default.SettingsSuggest,
-                                color = MaterialTheme.colorScheme.secondary,
-                                onClick = {},
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
+                    Text("Recovery", fontSize = 10.sp, fontWeight = FontWeight.Bold, softWrap = false)
                 }
             }
         }

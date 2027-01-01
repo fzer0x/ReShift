@@ -17,7 +17,8 @@ data class ZygiskAppEntry(
     val packageName: String,
     val scriptIds: List<String> = emptyList(),
     val scriptPath: String? = null,
-    val scriptId: String? = null
+    val scriptId: String? = null,
+    val allowSubprocesses: Boolean = false
 )
 
 data class ZygiskConfig(

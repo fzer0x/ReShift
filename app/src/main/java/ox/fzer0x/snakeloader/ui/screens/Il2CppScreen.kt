@@ -56,6 +56,7 @@ import ox.fzer0x.snakeloader.data.DiffChangeKind
 import ox.fzer0x.snakeloader.data.DiffEntryFilter
 import ox.fzer0x.snakeloader.data.Il2CppDiffReport
 import ox.fzer0x.snakeloader.data.Il2CppSnapshotMeta
+import ox.fzer0x.snakeloader.data.PatchPreset
 import ox.fzer0x.snakeloader.data.ScriptAuditSeverity
 import ox.fzer0x.snakeloader.data.ScriptAuditVerdict
 import ox.fzer0x.snakeloader.ui.components.GuidedWorkflowStepper
@@ -865,37 +866,108 @@ fun Il2CppScreen(
         )
     }
 
-    // GENERATED HOOK DIALOG WITH SCROLLABLE CODE PREVIEW
+    // GENERATED HOOK DIALOG WITH FORMAT SWITCHER (Frida JS / Dobby C++ / Dobby JSON)
     if (generatedCodeDialog != null) {
+        val selectedFormat by viewModel.selectedHookFormat
+        val selectedPreset by viewModel.selectedDobbyPreset
+        val dobbyPresets = listOf(
+            PatchPreset.RET_TRUE to "RET TRUE",
+            PatchPreset.RET_FALSE to "RET FALSE",
+            PatchPreset.RET_VOID to "RET VOID",
+            PatchPreset.NOP to "NOP"
+        )
         AlertDialog(
             onDismissRequest = { viewModel.dismissGeneratedCodeDialog() },
             title = { Text(generatedCodeDialog.first, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Copy this Frida snippet or save it directly into your script environment:", fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Il2CppViewModel.HookExportFormat.entries.forEach { format ->
+                            FilterChip(
+                                selected = selectedFormat == format,
+                                onClick = { viewModel.setHookExportFormat(format) },
+                                label = { Text(format.label, fontSize = 11.sp, maxLines = 1) }
+                            )
+                        }
+                    }
+
+                    if (selectedFormat == Il2CppViewModel.HookExportFormat.DOBBY_JSON) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(dobbyPresets) { (preset, label) ->
+                                FilterChip(
+                                    selected = selectedPreset == preset,
+                                    onClick = { viewModel.setDobbyPatchPreset(preset) },
+                                    label = { Text(label, fontSize = 10.sp) }
+                                )
+                            }
+                        }
+                    }
+
+                    val hintText = when (selectedFormat) {
+                        Il2CppViewModel.HookExportFormat.FRIDA_JS -> "Copy this Frida JS snippet into your script environment:"
+                        Il2CppViewModel.HookExportFormat.DOBBY_CPP -> "Zero-Frida Dobby C++ inline hook (NearBranch enabled):"
+                        Il2CppViewModel.HookExportFormat.DOBBY_JSON -> "Declarative RVA JSON profile for DobbyCodePatch / runtime runner:"
+                    }
+                    Text(hintText, fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
                     ScrollableCodePreview(
                         code = generatedCodeDialog.second,
                         maxHeight = 320.dp,
                         onCopy = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Frida Hook", generatedCodeDialog.second))
-                            Toast.makeText(context, "Copied hook snippet to clipboard!", Toast.LENGTH_SHORT).show()
+                            clipboard.setPrimaryClip(ClipData.newPlainText(selectedFormat.label, generatedCodeDialog.second))
+                            Toast.makeText(context, "Copied ${selectedFormat.label} snippet!", Toast.LENGTH_SHORT).show()
                         }
                     )
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("Frida Hook", generatedCodeDialog.second))
-                        Toast.makeText(context, "Copied hook snippet to clipboard!", Toast.LENGTH_SHORT).show()
-                        viewModel.dismissGeneratedCodeDialog()
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (selectedFormat == Il2CppViewModel.HookExportFormat.DOBBY_JSON) {
+                        TextButton(
+                            onClick = {
+                                val savedPath = viewModel.saveDobbyHookProfile(context)
+                                if (savedPath != null) {
+                                    Toast.makeText(context, "Saved: $savedPath", Toast.LENGTH_LONG).show()
+                                } else {
+                                    Toast.makeText(context, "Failed to save Dobby JSON profile", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Save, null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save")
+                        }
+                        TextButton(
+                            onClick = {
+                                viewModel.deployDobbyHookToZygisk(context)
+                                    .onSuccess { remotePath ->
+                                        Toast.makeText(context, "Deployed to $remotePath", Toast.LENGTH_LONG).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, "Deploy failed: ${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        ) {
+                            Icon(Icons.Default.Build, null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Zygisk")
+                        }
                     }
-                ) {
-                    Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy Snippet")
+                    Button(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText(selectedFormat.label, generatedCodeDialog.second))
+                            Toast.makeText(context, "Copied ${selectedFormat.label} snippet!", Toast.LENGTH_SHORT).show()
+                            viewModel.dismissGeneratedCodeDialog()
+                        }
+                    ) {
+                        Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy")
+                    }
                 }
             },
             dismissButton = {

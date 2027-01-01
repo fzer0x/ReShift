@@ -36,7 +36,7 @@ data class CustomKeystoreConfig(
  * (https://source.android.com/docs/security/features/apksigning/v2).
  */
 data class ApkSigningOptions(
-    val v1Enabled: Boolean = true,
+    val v1Enabled: Boolean = false,
     val v2Enabled: Boolean = true,
     val v3Enabled: Boolean = true,
     val minSdkVersion: Int = 24,

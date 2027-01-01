@@ -53,6 +53,12 @@ object FingerprintSpooferHook {
         spoofVerifiedBoot: Boolean
     )
 
+    @JvmStatic
+    external fun nativeDobbyGetVersion(): String
+
+    @JvmStatic
+    external fun nativeDobbyPatchCode(moduleName: String, rva: Long, patchBytes: ByteArray): Boolean
+
     private var isNativeLoaded = false
 
     private fun tryLoadNativeLibrary(profile: DeviceProfile) {

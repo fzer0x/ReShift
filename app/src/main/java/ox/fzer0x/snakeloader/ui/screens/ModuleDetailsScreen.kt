@@ -1,5 +1,12 @@
 package ox.fzer0x.snakeloader.ui.screens
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -138,6 +145,17 @@ fun ModuleDetailsScreen(
                 }
             }
 
+            item {
+                ModuleParametersSection(
+                    script = script,
+                    scriptManager = scriptManager,
+                    fridaManager = fridaManager,
+                    onRefresh = {
+                        installedApps = installedApps.toList()
+                    }
+                )
+            }
+
             if (script.metadata.targetPackages.isNotEmpty()) {
                 item {
                     SectionHeader("RECOMMENDED FOR")
@@ -260,4 +278,343 @@ fun ModuleDetailsScreen(
             }
         }
     }
+}
+
+@Composable
+fun ModuleParametersSection(
+    script: DownloadedScript,
+    scriptManager: ScriptManager,
+    fridaManager: FridaManager,
+    onRefresh: () -> Unit
+) {
+    var selectedRuntime by remember(script.id, script.metadata.runtime) {
+        mutableStateOf(script.metadata.runtime ?: "default")
+    }
+    var useNoPause by remember(script.id, script.metadata.useNoPause) {
+        mutableStateOf(script.metadata.useNoPause ?: false)
+    }
+    var useExceptorOff by remember(script.id, script.metadata.useExceptorOff) {
+        mutableStateOf(script.metadata.useExceptorOff ?: false)
+    }
+    var currentParams by remember(script.id, script.metadata.scriptParams) {
+        mutableStateOf(script.metadata.scriptParams)
+    }
+
+    var newKey by remember { mutableStateOf("") }
+    var newValue by remember { mutableStateOf("") }
+
+    ReShiftCard {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "MODULE LAUNCH PARAMETERS & RUNTIME",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    letterSpacing = 1.2.sp
+                )
+            }
+
+            Text(
+                text = "Configure engine execution mode and parameters specifically for this module.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+
+            // JS ENGINE RUNTIME CHOICE
+            Text(
+                text = "JS Engine Runtime",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = selectedRuntime == "default" || selectedRuntime == "qjs",
+                    onClick = {
+                        selectedRuntime = "default"
+                        scriptManager.updateScriptRuntime(script.id, null, useNoPause, useExceptorOff, fridaManager.settings)
+                        onRefresh()
+                    },
+                    label = { Text("Default (QuickJS)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = {
+                        if (selectedRuntime == "default" || selectedRuntime == "qjs") {
+                            Icon(Icons.Default.Check, null, modifier = Modifier.size(14.dp))
+                        }
+                    },
+                    shape = ReShiftChipShape,
+                    modifier = Modifier.weight(1f)
+                )
+
+                FilterChip(
+                    selected = selectedRuntime == "v8",
+                    onClick = {
+                        selectedRuntime = "v8"
+                        scriptManager.updateScriptRuntime(script.id, "v8", useNoPause, useExceptorOff, fridaManager.settings)
+                        onRefresh()
+                    },
+                    label = { Text("V8 Engine (--runtime=v8)", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                    leadingIcon = {
+                        if (selectedRuntime == "v8") {
+                            Icon(Icons.Default.Speed, null, modifier = Modifier.size(14.dp))
+                        }
+                    },
+                    shape = ReShiftChipShape,
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+
+            // FRIDA LAUNCH FLAGS
+            Text(
+                text = "Module Launch Flags",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("No Pause (--no-pause)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Prevent target app pause on injection start", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(
+                    checked = useNoPause,
+                    onCheckedChange = { checked ->
+                        useNoPause = checked
+                        scriptManager.updateScriptRuntime(script.id, if (selectedRuntime == "v8") "v8" else null, checked, useExceptorOff, fridaManager.settings)
+                        onRefresh()
+                    },
+                    modifier = Modifier.scale(0.8f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Exceptor Off (--exceptor off)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Disable Frida crash exception handler", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(
+                    checked = useExceptorOff,
+                    onCheckedChange = { checked ->
+                        useExceptorOff = checked
+                        scriptManager.updateScriptRuntime(script.id, if (selectedRuntime == "v8") "v8" else null, useNoPause, checked, fridaManager.settings)
+                        onRefresh()
+                    },
+                    modifier = Modifier.scale(0.8f)
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+
+            // CUSTOM SCRIPT PARAMETERS (SCRIPT_PARAMS)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Custom Script Parameters",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Injected into script as SCRIPT_PARAMS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (currentParams.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    currentParams.forEach { (key, value) ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "$key:",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = value,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        val updated = currentParams - key
+                                        currentParams = updated
+                                        scriptManager.setScriptParams(script.id, updated)
+                                        onRefresh()
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove parameter",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val focusManager = LocalFocusManager.current
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = newKey,
+                    onValueChange = { newKey = it },
+                    placeholder = { Text("Parameter Key", fontSize = 11.sp) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    shape = ReShiftButtonShape
+                )
+                OutlinedTextField(
+                    value = newValue,
+                    onValueChange = { newValue = it },
+                    placeholder = { Text("Value", fontSize = 11.sp) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (newKey.isNotBlank()) {
+                                val updated = currentParams + (newKey.trim() to newValue.trim())
+                                currentParams = updated
+                                scriptManager.setScriptParams(script.id, updated)
+                                newKey = ""
+                                newValue = ""
+                                onRefresh()
+                                focusManager.clearFocus()
+                            }
+                        }
+                    ),
+                    shape = ReShiftButtonShape
+                )
+                IconButton(
+                    onClick = {
+                        if (newKey.isNotBlank()) {
+                            val updated = currentParams + (newKey.trim() to newValue.trim())
+                            currentParams = updated
+                            scriptManager.setScriptParams(script.id, updated)
+                            newKey = ""
+                            newValue = ""
+                            onRefresh()
+                            focusManager.clearFocus()
+                        }
+                    },
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Add Parameter",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ModuleParametersDialog(
+    script: DownloadedScript,
+    scriptManager: ScriptManager,
+    fridaManager: FridaManager,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .fillMaxWidth(0.94f)
+            .padding(16.dp)
+            .imePadding(),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Tune, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Module Parameters: ${script.name}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                ModuleParametersSection(
+                    script = script,
+                    scriptManager = scriptManager,
+                    fridaManager = fridaManager,
+                    onRefresh = onRefresh
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss, shape = ReShiftButtonShape) {
+                Text("Done")
+            }
+        }
+    )
 }

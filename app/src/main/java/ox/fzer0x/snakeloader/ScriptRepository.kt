@@ -26,7 +26,11 @@ data class ModuleMetadata(
     val minSnakeVersion: Int? = null,
     val noEdit: Boolean = false,
     val category: String? = null,
-    val apkPath: String? = null
+    val apkPath: String? = null,
+    val runtime: String? = null,
+    val useNoPause: Boolean? = null,
+    val useExceptorOff: Boolean? = null,
+    val scriptParams: Map<String, String> = emptyMap()
 )
 
 data class DownloadedScript(

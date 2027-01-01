@@ -141,22 +141,24 @@ class XposedInit : IXposedHookLoadPackage {
                 XposedBridge.log("[ReShift Vector Spoofer] XSharedPreferences error: ${t.message}")
             }
 
-            // 3. Try root config path (for Root / SELinux permissive file IPC without /data/local/tmp artifacts)
-            try {
-                val file = File(ROOT_CONFIG_PATH)
-                if (file.exists() && file.canRead()) {
-                    val json = file.readText()
-                    if (json.isNotEmpty()) {
-                        val config = gson.fromJson(json, SpooferConfigData::class.java)
-                        if (config != null) {
-                            if (!config.isEngineEnabled) return null
-                            val profile = getProfileFromConfig(config, packageName)
-                            if (profile != null) return profile
+            // 3. Try root config path ONLY when running as root (normal app UIDs cannot read chmod 700 /data/adb/reshift)
+            if (android.os.Process.myUid() == 0) {
+                try {
+                    val file = File(ROOT_CONFIG_PATH)
+                    if (file.exists() && file.canRead()) {
+                        val json = file.readText()
+                        if (json.isNotEmpty()) {
+                            val config = gson.fromJson(json, SpooferConfigData::class.java)
+                            if (config != null) {
+                                if (!config.isEngineEnabled) return null
+                                val profile = getProfileFromConfig(config, packageName)
+                                if (profile != null) return profile
+                            }
                         }
                     }
+                } catch (t: Throwable) {
+                    XposedBridge.log("[ReShift Vector Spoofer] Error reading $ROOT_CONFIG_PATH: ${t.message}")
                 }
-            } catch (t: Throwable) {
-                XposedBridge.log("[ReShift Vector Spoofer] Error reading $ROOT_CONFIG_PATH: ${t.message}")
             }
 
             return null

@@ -4,6 +4,61 @@ All notable changes, design system unification, IL2CPP Inspector features, Frida
 
 ---
 
+## [1.3.1] - 2026-03-01 - Native Dobby Inline Hook & Patch Generator, Undetected Frida Gadget Preset, Built-in Script Repo, Per-Module Runtime Config & Overlay Control
+
+### Zero-Frida Native Dobby Inline Hook & Patch Generator (`DobbyHookGenerator.kt`, `dobby-hook-runtime.cpp`, `spoofer-native.cpp`, `Il2CppScreen.kt`, `Il2CppViewModel.kt`)
+- **Embedded Dobby Static Engine (`libreshift_spoofer_native.so` & `dobby_static`)**: Statically linked Dobby inline hook engine (`dobby_static`) with NearBranch Trampoline support (`dobby_enable_near_branch_trampoline()`), `DobbyHook`, `DobbyCodePatch`, `DobbyInstrument`, and `DobbySymbolResolver` C++ JNI bindings.
+- **Declarative Dobby Hook Generator (`DobbyHookGenerator.kt`)**: Automatically generates standalone C++ inline hook source code (`DOBBY_CPP`) and declarative RVA patch JSON specs (`DOBBY_JSON`) for dumped IL2CPP & UE4 functions.
+- **ARM64 Bytecode Presets & Zygisk Deployment**: Supports interactive patch presets (`RET_TRUE` `010080D2C0035FD6`, `RET_FALSE`, `RET_ZERO`, `NOP_FUNCTION`) with one-tap *"Deploy to Zygisk"* staging (`/data/adb/reshift/hooks/<pkg>.json`). On target app launch, Zygisk applies high-performance Dobby inline hooks or ARM64 bytecode patches at native load time with zero Frida runtime overhead and zero detectable `/proc/self/maps` Frida strings.
+- **IL2CPP Export Switcher (`Il2CppScreen.kt`)**: Integrated a 3-way format switcher (`Frida JS`, `Dobby C++`, `Dobby JSON`) into the IL2CPP reverse engineering workflow.
+
+### Undetected Frida Gadget Preset & Enhanced Release Fetching (`FridaApkPatcherEngine.kt`, `FridaPatcherScreen.kt`, `FridaApkPatcherTest.kt`)
+- **Undetected Frida Gadget Preset**: Added `UNDETECTED` gadget source preset targeting `zer0def/undetected-frida` releases (fallback tag `17.32.3`, `undetected-frida-gadget-*.so.xz`) alongside Official, Florida, and StrongR presets.
+- **Direct Fallback Release Assets**: Implemented `buildDirectFallbackAsset()` for direct gadget download URL resolution during API rate-limiting or offline scenarios.
+- **Release API Optimization & Skipping**: Added multi-page release scanning (up to `MAX_RELEASE_SCAN_PAGES = 3`), release cache TTL (`RELEASE_CACHE_TTL_MS = 10 min`), repository URL cleaning (`cleanGitHubRepo`), tag normalization, and automatic empty release skipping (Florida, StrongR).
+- **Patcher UI Step Redesign**: Streamlined `FridaPatcherScreen` into 5 clear step cards (Target Selection, Injection Method & Library, Frida Gadget Source, Custom Key, Patch Execution & Output) with `ReShiftCard`, `ReShiftButtonShape`, `SectionHeader`, and typography consistency.
+- **Unit Tests**: Added test cases in `FridaApkPatcherTest.kt` for repository URL cleaning and release tag parsing.
+
+### Dobby Hybrid Inline Hooking & Virtual ProcFS Stealth (`spoofer-native.cpp`, `dobby-hook-runtime.cpp`, `FingerprintSpooferHook.kt`)
+- **Dobby & ByteHook Hybrid Architecture**: Integrated static Dobby inline hooks for critical libc functions (`__system_property_read_callback`, `openat`, `readlinkat`, `fstat`, `fstatfs`) alongside ByteHook PLT/GOT hooks in `libreshift_spoofer_native.so` to prevent `dlsym` and internal libc bypasses.
+- **Virtual ProcFS File Descriptor Tracking**: Implemented `dup`, `dup2`, `dup3`, and `fcntl` fd cloning for virtual `/proc` fds with `PROC_SUPER_MAGIC` statfs type masking and zero `st_size` reporting.
+- **Native Dobby JNI API**: Exposed `nativeDobbyGetVersion()` and `nativeDobbyPatchCode()` in `FingerprintSpooferHook.kt` for native code patching.
+
+### Built-in Frida Script Repository & Module Library (`ReShiftModules/Repo/`, `README.md`)
+- **Categorized Script Module Library**: Added a comprehensive repository of over 30 categorized Frida script modules under `assets/ReShiftModules/Repo/` covering Root/Jailbreak bypass, SSL Pinning, Biometrics, Anti-Debug, RASP, Play Integrity, System Services, Cross-Platform Runtimes, Crypto Interception, Network Traffic, Native Hooks, and OS-specific scripts.
+- **Module Repository Documentation**: Created repository guide in `ReShiftModules/Repo/README.md` detailing metadata conventions, parameters, and execution rules.
+
+### Per-Module Runtime & Parameter Management in Modules Tab (`ScriptRepository.kt`, `ScriptManager.kt`, `FridaManager.kt`, `MultiScriptLoader.kt`, `ModulesScreen.kt`, `ModuleDetailsScreen.kt`)
+- **Module-Specific Runtime & Flag Config**: Expanded `ModuleMetadata` with `runtime` ("v8", "qjs", "default"), `useNoPause` (`--no-pause`), `useExceptorOff` (`--exceptor off`), and `scriptParams` (`Map<String, String>`).
+- **Header Metadata Parser**: Automatically extracts `@runtime v8`, `@nopause`, `@exceptor off`, and `@param key=value` header comments from Frida scripts.
+- **Dynamic Frida Launch Flags**: `FridaManager` checks assigned module parameters on launch or attach and dynamically passes `--runtime=v8`, `--no-pause`, and `--exceptor off` flags as required.
+- **JS Parameter Ingestion**: `MultiScriptLoader` injects per-module `SCRIPT_PARAMS` and `SCRIPT_CONFIG` JS objects directly into each script closure at runtime.
+- **Module Badges & Editor UI**: Added `V8 ENGINE` and `N PARAMS` badges to `ModuleListItem` cards in `ModulesScreen.kt`, alongside a dedicated *"MODULE LAUNCH PARAMETERS & RUNTIME"* editor section in `ModuleDetailsScreen.kt` and a quick-access `ModuleParametersDialog`.
+
+### One-Tap Frida Script Injection & Target Selection (`ModulesScreen.kt`, `ModuleListItem`)
+- **Direct Script Injection Action**: Added `PlayArrow` *"Start Frida Inject"* button directly to `ModuleListItem` cards and action menus.
+- **Interactive App Picker**: Integrated target app selector dialog (`showInjectAppPicker`) for immediate target app selection, binding, and Frida injection.
+
+### Soft Keyboard (IME) Insets & Dialog Focus Fixes (`ModuleDetailsScreen.kt`, `ScriptEditorScreen.kt`)
+- **Dialog Window Properties**: Added `DialogProperties(usePlatformDefaultWidth = false)` and `.imePadding()` to `ModuleParametersDialog`, resolving soft keyboard IME focus bugs in Compose dialogs.
+- **Keyboard Actions**: Added `KeyboardOptions` (`imeAction = ImeAction.Next / ImeAction.Done`) and `LocalFocusManager` for parameter key-value text fields.
+- **Screen IME Padding**: Added `.imePadding()` to `ScriptEditorScreen` and `ModuleDetailsScreen` to automatically lift layouts when the soft keyboard appears.
+
+### Overlay Service & Quick-Access HUD Controls (`OverlayService.kt`, `SettingsManager.kt`, `SettingsScreen.kt`, `ModulesScreen.kt`)
+- **Logcat Overlay Stream**: Fixed `TYPE_LOGCAT` filtering in `OverlayService.kt` so live Android Logcat streams render properly without dropping regular non-script logs.
+- **Trainer Overlay Control**: Added `isTrainerOverlayEnabled` setting (default `false`) and a toggle in `SettingsScreen.kt`. `trainerComposeView` is now strictly loaded only when explicitly enabled, eliminating unexpected popup trainer overlays on service start.
+- **HUD Quick Toggles**: Added interactive header chips for `Script HUD`, `Frida HUD`, and `Logcat HUD` overlays directly in `ModulesScreen.kt`.
+
+### Toolbox UI Densification & Reboot Controls (`FridaToolboxScreen.kt`, `SettingsScreen.kt`)
+- **Toolbox Screen Redesign**: Compacted card paddings, introduced `ToolboxTileCard` quick action grids, and streamlined `PowerControlCard` into a low-profile device reboot control bar.
+- **Soft & Full Reboot Dialogs**: Integrated choice of Soft Reboot (Zygote restart) or Full System Reboot upon Magisk module installation in `SettingsScreen.kt`.
+
+### In-App Installer & Build Packaging
+- Updated `versionCode = 131` and `versionName = "1.3.1"` in `app/build.gradle.kts` and `MagiskModule/module.prop`.
+- Re-packed `MagiskModule/ReShift.zip` and updated `app/src/main/assets/ReShift.zip`.
+
+---
+
 ## [1.3.0] - Non-Root Frida APK Patcher, Offset Solver, Capstone/Keystone ASM Engine, Native Memory Scanner, Runtime DEX Unpacker, IL2CPP Snapshot Diffing & Audit, LLM Power Management, Beginner Mode, Native Spoofer 2.0 & Security Hardening
 
 ### Autonomous AI Agent RE Tool-Calling, GBNF Grammar Decoding & `.rshift` Recipes (`AutonomousAgentEngine.kt`, `AgentToolExecutor.kt`, `AgentGbnfGrammars.kt`, `ReShiftRecipe.kt`, `ReShiftRecipeManager.kt`, `llama-bridge.cpp`)

@@ -8,6 +8,23 @@ import kotlin.random.Random
  */
 object DeviceSpooferPresets {
 
+    private data class CarrierPreset(
+        val operator: String,
+        val name: String,
+        val countryIso: String,
+        val iccidPrefix: String,
+        val phonePrefix: String
+    )
+
+    private val CARRIER_PRESETS = listOf(
+        CarrierPreset("310260", "T-Mobile", "us", "8901260", "+1555"),
+        CarrierPreset("310410", "AT&T", "us", "8901410", "+1555"),
+        CarrierPreset("311480", "Verizon", "us", "8914800", "+1555"),
+        CarrierPreset("26201", "Telekom.de", "de", "8949010", "+49171"),
+        CarrierPreset("26202", "Vodafone.de", "de", "8949020", "+49172"),
+        CarrierPreset("26207", "O2 - de", "de", "8949070", "+49176")
+    )
+
     val PIXEL_8_PRO = DeviceProfile(
         profileId = "preset_pixel_8_pro",
         name = "Google Pixel 8 Pro",
@@ -30,8 +47,11 @@ object DeviceSpooferPresets {
         securityPatch = "2024-05-05",
         glVendor = "ARM",
         glRenderer = "Mali-G715",
-        drmDeviceId = "41524d2d473731352d44524d30303031",
-        isGlobal = false
+        drmDeviceId = "41524d2d473731352d44524d3030303141524d2d473731352d44524d30303031",
+        isGlobal = false,
+        simOperator = "310260",
+        simOperatorName = "T-Mobile",
+        simCountryIso = "us"
     )
 
     val GALAXY_S24_ULTRA = DeviceProfile(
@@ -56,8 +76,11 @@ object DeviceSpooferPresets {
         securityPatch = "2024-04-01",
         glVendor = "Qualcomm",
         glRenderer = "Adreno (TM) 750",
-        drmDeviceId = "51434f4d2d416472656e6f3735300000",
-        isGlobal = false
+        drmDeviceId = "51434f4d2d416472656e6f373530000051434f4d2d416472656e6f3735300000",
+        isGlobal = false,
+        simOperator = "26202",
+        simOperatorName = "Vodafone.de",
+        simCountryIso = "de"
     )
 
     val XIAOMI_14_PRO = DeviceProfile(
@@ -82,8 +105,11 @@ object DeviceSpooferPresets {
         securityPatch = "2024-03-01",
         glVendor = "Qualcomm",
         glRenderer = "Adreno (TM) 750",
-        drmDeviceId = "5849414f4d492d44524d303030303031",
-        isGlobal = false
+        drmDeviceId = "5849414f4d492d44524d3030303030315849414f4d492d44524d303030303031",
+        isGlobal = false,
+        simOperator = "26201",
+        simOperatorName = "Telekom.de",
+        simCountryIso = "de"
     )
 
     val ONEPLUS_12 = DeviceProfile(
@@ -108,8 +134,11 @@ object DeviceSpooferPresets {
         securityPatch = "2024-04-05",
         glVendor = "Qualcomm",
         glRenderer = "Adreno (TM) 750",
-        drmDeviceId = "4f4e45504c55532d44524d3030303031",
-        isGlobal = false
+        drmDeviceId = "4f4e45504c55532d44524d30303030314f4e45504c55532d44524d3030303031",
+        isGlobal = false,
+        simOperator = "310410",
+        simOperatorName = "AT&T",
+        simCountryIso = "us"
     )
 
     val ALL_PRESETS = listOf(PIXEL_8_PRO, GALAXY_S24_ULTRA, XIAOMI_14_PRO, ONEPLUS_12)
@@ -119,13 +148,16 @@ object DeviceSpooferPresets {
      */
     fun generateRandomProfile(base: DeviceProfile? = null): DeviceProfile {
         val basePreset = base ?: ALL_PRESETS.random()
+        val carrier = CARRIER_PRESETS.random()
         val randomSerial = generateRandomHex(12).uppercase()
         val randomAndroidId = generateRandomHex(16).lowercase()
         val randomGsfId = generateRandomHex(16).lowercase()
         val randomAdvertisingId = UUID.randomUUID().toString()
         val randomMac = generateRandomMac()
         val randomImei = generateRandomValidImei()
-        val randomDrmId = generateRandomHex(32).lowercase()
+        val randomDrmId = generateRandomWidevineId()
+        val randomIccid = generateRandomValidIccid(carrier.iccidPrefix)
+        val randomPhone = carrier.phonePrefix + (1000000..9999999).random().toString()
 
         val isPreset = base == null || ALL_PRESETS.any { it.profileId == base.profileId }
         val targetProfileId = if (isPreset) UUID.randomUUID().toString() else basePreset.profileId
@@ -144,18 +176,33 @@ object DeviceSpooferPresets {
             macAddress = randomMac,
             imei = randomImei,
             drmDeviceId = randomDrmId,
+            simOperator = carrier.operator,
+            simOperatorName = carrier.name,
+            simCountryIso = carrier.countryIso,
+            simSerialNumber = randomIccid,
+            phoneNumber = randomPhone,
             isGlobal = false
         )
     }
+
+    /**
+     * Generates a random 32-byte (64 lowercase hex chars) Widevine Device Unique ID.
+     */
+    fun generateRandomWidevineId(): String = generateRandomHex(64).lowercase()
 
     private fun generateRandomHex(length: Int): String {
         val chars = "0123456789abcdef"
         return (1..length).map { chars.random() }.joinToString("")
     }
 
+    /**
+     * Generates a valid unicast, locally-administered Wi-Fi MAC address (bit 0 = 0, bit 1 = 1),
+     * matching Android's MAC randomization format.
+     */
     private fun generateRandomMac(): String {
-        val octets = List(6) { "%02X".format(Random.nextInt(0, 256)) }
-        return octets.joinToString(":")
+        val firstOctet = (Random.nextInt(0, 256) and 0xFE) or 0x02
+        val rest = List(5) { Random.nextInt(0, 256) }
+        return (listOf(firstOctet) + rest).joinToString(":") { "%02X".format(it) }
     }
 
     /**
@@ -168,6 +215,16 @@ object DeviceSpooferPresets {
         val first14 = (tac + snr).take(14)
         val checkDigit = calculateLuhnCheckDigit(first14)
         return first14 + checkDigit
+    }
+
+    /**
+     * Generates a 20-digit Luhn-valid ICCID for the given carrier prefix.
+     */
+    private fun generateRandomValidIccid(prefix: String): String {
+        val bodyLen = (19 - prefix.length).coerceAtLeast(1)
+        val body = (1..bodyLen).map { Random.nextInt(0, 10) }.joinToString("")
+        val first19 = (prefix + body).take(19)
+        return first19 + calculateLuhnCheckDigit(first19)
     }
 
     private fun calculateLuhnCheckDigit(numberStr: String): Int {

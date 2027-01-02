@@ -67,6 +67,8 @@ struct SpoofConfig {
     std::string securityPatch;
     std::string glVendor;
     std::string glRenderer;
+    std::string buildId;
+    std::string incremental;
 };
 
 static SpoofConfig g_config;
@@ -80,21 +82,49 @@ static std::atomic<bool> g_spoof_gpu{true};
 static std::atomic<bool> g_hide_proc_and_root{true};
 static std::atomic<bool> g_spoof_verified_boot{true};
 
-// Pointer-stable C-string buffers for glGetString / eglQueryString
-static char g_gl_vendor_buf[256] = {0};
-static char g_gl_renderer_buf[256] = {0};
-static uint32_t g_vk_vendor_id = 0;
+// Pointer-stable ring-buffered C-string slots for lock-free glGetString / eglQueryString
+// (avoids data races when initNativeSpoofer is re-invoked during hot reload)
+static constexpr size_t kGlBufSlots = 4;
+static char g_gl_vendor_slots[kGlBufSlots][256] = {{0}};
+static char g_gl_renderer_slots[kGlBufSlots][256] = {{0}};
+static size_t g_gl_slot_index = 0;
+static std::atomic<const char *> g_gl_vendor_ptr{nullptr};
+static std::atomic<const char *> g_gl_renderer_ptr{nullptr};
+static std::atomic<uint32_t> g_vk_vendor_id{0};
 
-// Track virtualized memfd -> original /proc path to hide memfd artifacts from readlink(/proc/self/fd/<N>)
+// Forward declaration for raw fstat bypass (avoids hook recursion during FD identity checks)
+static int (*g_dobby_orig_fstat)(int fd, struct stat *statbuf) = nullptr;
+
+static int raw_fstat_fd(int fd, struct stat *st) {
+    auto orig = g_dobby_orig_fstat;
+    return orig ? orig(fd, st) : fstat(fd, st);
+}
+
+// Track virtualized memfd -> original /proc path + (st_dev, st_ino) identity to detect FD reuse
+struct VirtualProcFd {
+    std::string original_path;
+    dev_t st_dev = 0;
+    ino_t st_ino = 0;
+    bool has_identity = false;
+};
+
 static std::mutex g_virtual_fd_mutex;
-static std::unordered_map<int, std::string> g_virtual_proc_fds;
+static std::unordered_map<int, VirtualProcFd> g_virtual_proc_fds;
 
 static std::atomic<uint32_t> g_memfd_seq{0};
 
 static void register_virtual_proc_fd(int fd, const std::string &original_path) {
     if (fd < 0) return;
+    VirtualProcFd entry;
+    entry.original_path = original_path;
+    struct stat st{};
+    if (raw_fstat_fd(fd, &st) == 0) {
+        entry.st_dev = st.st_dev;
+        entry.st_ino = st.st_ino;
+        entry.has_identity = true;
+    }
     std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
-    g_virtual_proc_fds[fd] = original_path;
+    g_virtual_proc_fds[fd] = std::move(entry);
 }
 
 static void unregister_virtual_proc_fd(int fd) {
@@ -103,10 +133,32 @@ static void unregister_virtual_proc_fd(int fd) {
     g_virtual_proc_fds.erase(fd);
 }
 
-static bool is_virtual_proc_fd(int fd) {
+static bool is_virtual_proc_fd(int fd, const struct stat *known_stat = nullptr) {
     if (fd < 0) return false;
-    std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
-    return g_virtual_proc_fds.find(fd) != g_virtual_proc_fds.end();
+    VirtualProcFd entry;
+    {
+        std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
+        auto it = g_virtual_proc_fds.find(fd);
+        if (it == g_virtual_proc_fds.end()) return false;
+        entry = it->second;
+    }
+    if (entry.has_identity) {
+        struct stat st{};
+        const struct stat *actual = known_stat;
+        if (actual == nullptr) {
+            if (raw_fstat_fd(fd, &st) != 0) {
+                unregister_virtual_proc_fd(fd);
+                return false;
+            }
+            actual = &st;
+        }
+        if (actual->st_dev != entry.st_dev || actual->st_ino != entry.st_ino) {
+            // FD was closed and reused by the kernel for a different file; evict stale mapping
+            unregister_virtual_proc_fd(fd);
+            return false;
+        }
+    }
+    return true;
 }
 
 static void clone_virtual_proc_fd(int oldfd, int newfd) {
@@ -137,12 +189,22 @@ static std::optional<std::string> lookup_virtual_proc_fd_for_link(const char *pa
     long fd_val = strtol(rest, &endptr, 10);
     if (endptr == rest || *endptr != '\0' || fd_val < 0 || fd_val > INT32_MAX) return std::nullopt;
 
-    std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
-    auto it = g_virtual_proc_fds.find(static_cast<int>(fd_val));
-    if (it != g_virtual_proc_fds.end()) {
-        return it->second;
+    const int fd = static_cast<int>(fd_val);
+    VirtualProcFd entry;
+    {
+        std::lock_guard<std::mutex> lock(g_virtual_fd_mutex);
+        auto it = g_virtual_proc_fds.find(fd);
+        if (it == g_virtual_proc_fds.end()) return std::nullopt;
+        entry = it->second;
     }
-    return std::nullopt;
+    if (entry.has_identity) {
+        struct stat st{};
+        if (raw_fstat_fd(fd, &st) != 0 || st.st_dev != entry.st_dev || st.st_ino != entry.st_ino) {
+            unregister_virtual_proc_fd(fd);
+            return std::nullopt;
+        }
+    }
+    return entry.original_path;
 }
 
 static std::string resolve_at_path(int dirfd, const char *pathname) {
@@ -236,40 +298,52 @@ static std::optional<std::string> get_spoofed_value(const char *name) {
                   boardLower.find("pineapple") != std::string::npos ||
                   boardLower.find("shennong") != std::string::npos;
 
-    if (ends_with(k, ".model") || k == "ro.product.model" || k == "ro.product.marketname") {
+    const bool isProductProp = starts_with(k.c_str(), "ro.product.") ||
+                               (starts_with(k.c_str(), "ro.") && k.find(".product.") != std::string::npos);
+    const bool isBuildProp = starts_with(k.c_str(), "ro.build.") ||
+                             (starts_with(k.c_str(), "ro.") && k.find(".build.") != std::string::npos);
+
+    if ((isProductProp && ends_with(k, ".model")) || k == "ro.product.marketname") {
         return g_config.model;
     }
-    if (ends_with(k, ".brand") || k == "ro.product.brand") {
+    if (isProductProp && ends_with(k, ".brand")) {
         return g_config.brand;
     }
-    if (ends_with(k, ".manufacturer") || k == "ro.product.manufacturer") {
+    if (isProductProp && ends_with(k, ".manufacturer")) {
         return g_config.manufacturer;
     }
-    if (ends_with(k, ".device") || k == "ro.product.device") {
+    if (isProductProp && ends_with(k, ".device")) {
         return g_config.device;
     }
-    if ((ends_with(k, ".name") && k.find("ro.product") == 0) || k == "ro.product.name") {
+    if (isProductProp && ends_with(k, ".name")) {
         return g_config.product;
     }
-    if (k == "ro.product.board" || k == "ro.board.platform" || k == "ro.mediatek.platform") {
+    if (k == "ro.product.board" || k == "ro.board.platform" || k == "ro.mediatek.platform" || k == "ro.bootloader") {
         return g_config.board;
     }
-    if (k == "ro.hardware" || k == "ro.boot.hardware" || k == "ro.chipname") {
+    if (k == "ro.hardware" || k == "ro.boot.hardware" || k == "ro.chipname" || k == "ro.hardware.keystore") {
         return g_config.hardware;
     }
-    if (ends_with(k, ".fingerprint") || k == "ro.build.fingerprint") {
+    if (isBuildProp && ends_with(k, ".fingerprint")) {
         return g_config.fingerprint;
+    }
+    if ((k == "ro.build.id" || k == "ro.build.display.id" || (isBuildProp && ends_with(k, ".build.id"))) &&
+        !g_config.buildId.empty()) {
+        return g_config.buildId;
+    }
+    if (isBuildProp && ends_with(k, ".version.incremental") && !g_config.incremental.empty()) {
+        return g_config.incremental;
     }
     if (k == "ro.serialno" || k == "ro.boot.serialno") {
         return g_config.serial;
     }
-    if (ends_with(k, ".version.release") || k == "ro.build.version.release") {
+    if (isBuildProp && ends_with(k, ".version.release")) {
         return g_config.releaseVersion;
     }
-    if (ends_with(k, ".version.sdk") || k == "ro.build.version.sdk") {
+    if (isBuildProp && ends_with(k, ".version.sdk")) {
         return g_config.sdkInt;
     }
-    if (ends_with(k, ".version.security_patch") || k == "ro.build.version.security_patch") {
+    if (isBuildProp && ends_with(k, ".version.security_patch")) {
         return g_config.securityPatch;
     }
     if (k == "ro.soc.manufacturer") {
@@ -277,6 +351,9 @@ static std::optional<std::string> get_spoofed_value(const char *name) {
     }
     if (k == "ro.soc.model") {
         return g_config.board;
+    }
+    if (k == "ro.miui.ui.version.name" || k == "ro.build.version.oppo" || k == "ro.build.version.oneplus") {
+        return std::string("");
     }
 
     return std::nullopt;
@@ -363,11 +440,17 @@ static const unsigned char *hooked_glGetString(uint32_t name) {
     BYTEHOOK_STACK_SCOPE();
 
     if (g_active.load(std::memory_order_acquire) && g_spoof_gpu.load(std::memory_order_relaxed)) {
-        if (name == kGlVendor && g_gl_vendor_buf[0] != '\0') {
-            return reinterpret_cast<const unsigned char *>(g_gl_vendor_buf);
+        if (name == kGlVendor) {
+            const char *vendor = g_gl_vendor_ptr.load(std::memory_order_acquire);
+            if (vendor != nullptr && vendor[0] != '\0') {
+                return reinterpret_cast<const unsigned char *>(vendor);
+            }
         }
-        if (name == kGlRenderer && g_gl_renderer_buf[0] != '\0') {
-            return reinterpret_cast<const unsigned char *>(g_gl_renderer_buf);
+        if (name == kGlRenderer) {
+            const char *renderer = g_gl_renderer_ptr.load(std::memory_order_acquire);
+            if (renderer != nullptr && renderer[0] != '\0') {
+                return reinterpret_cast<const unsigned char *>(renderer);
+            }
         }
     }
 
@@ -378,8 +461,11 @@ static const char *hooked_eglQueryString(void *dpy, int32_t name) {
     BYTEHOOK_STACK_SCOPE();
 
     if (g_active.load(std::memory_order_acquire) && g_spoof_gpu.load(std::memory_order_relaxed)) {
-        if (name == kEglVendor && g_gl_vendor_buf[0] != '\0') {
-            return g_gl_vendor_buf;
+        if (name == kEglVendor) {
+            const char *vendor = g_gl_vendor_ptr.load(std::memory_order_acquire);
+            if (vendor != nullptr && vendor[0] != '\0') {
+                return vendor;
+            }
         }
     }
 
@@ -395,13 +481,15 @@ static void hooked_vkGetPhysicalDeviceProperties(void *physicalDevice, void *pPr
         g_active.load(std::memory_order_acquire) &&
         g_spoof_gpu.load(std::memory_order_relaxed)) {
         auto *base = static_cast<uint8_t *>(pProperties);
-        if (g_vk_vendor_id != 0) {
-            std::memcpy(base + kVkVendorIdOffset, &g_vk_vendor_id, sizeof(uint32_t));
+        uint32_t vendorId = g_vk_vendor_id.load(std::memory_order_relaxed);
+        if (vendorId != 0) {
+            std::memcpy(base + kVkVendorIdOffset, &vendorId, sizeof(uint32_t));
         }
-        if (g_gl_renderer_buf[0] != '\0') {
+        const char *renderer = g_gl_renderer_ptr.load(std::memory_order_acquire);
+        if (renderer != nullptr && renderer[0] != '\0') {
             char *deviceName = reinterpret_cast<char *>(base + kVkDeviceNameOffset);
             std::memset(deviceName, 0, kVkMaxPhysicalDeviceNameSize);
-            std::strncpy(deviceName, g_gl_renderer_buf, kVkMaxPhysicalDeviceNameSize - 1);
+            std::strncpy(deviceName, renderer, kVkMaxPhysicalDeviceNameSize - 1);
         }
     }
 }
@@ -842,7 +930,7 @@ static int hooked_fstat(int fd, struct stat *statbuf) {
     if (ret == 0 && statbuf != nullptr &&
         g_active.load(std::memory_order_acquire) &&
         g_hide_proc_and_root.load(std::memory_order_relaxed) &&
-        is_virtual_proc_fd(fd)) {
+        is_virtual_proc_fd(fd, statbuf)) {
         // Real procfs pseudo-files (/proc/self/maps, status, cpuinfo) report st_size == 0
         statbuf->st_size = 0;
         statbuf->st_blocks = 0;
@@ -903,29 +991,101 @@ static int hooked_uname(struct utsname *buf) {
 }
 
 // ============================================================================
+// 5. dl_iterate_phdr() Shared Object Enumeration Filtering (PLT/GOT)
+// ============================================================================
+
+struct DlPhdrFilterCtx {
+    int (*orig_cb)(struct dl_phdr_info *info, size_t size, void *data);
+    void *orig_data;
+};
+
+static int dl_phdr_filter_trampoline(struct dl_phdr_info *info, size_t size, void *data) {
+    auto *ctx = static_cast<DlPhdrFilterCtx *>(data);
+    if (!ctx || !ctx->orig_cb) return 0;
+
+    if (info != nullptr && info->dlpi_name != nullptr && info->dlpi_name[0] != '\0') {
+        if (contains_suspicious_maps_token(info->dlpi_name)) {
+            return 0; // Skip hidden module and continue iteration
+        }
+    }
+    return ctx->orig_cb(info, size, ctx->orig_data);
+}
+
+static int hooked_dl_iterate_phdr(
+        int (*callback)(struct dl_phdr_info *info, size_t size, void *data),
+        void *data) {
+    BYTEHOOK_STACK_SCOPE();
+
+    if (callback != nullptr &&
+        g_active.load(std::memory_order_acquire) &&
+        g_hide_proc_and_root.load(std::memory_order_relaxed)) {
+        DlPhdrFilterCtx ctx{callback, data};
+        return BYTEHOOK_CALL_PREV(hooked_dl_iterate_phdr, dl_phdr_filter_trampoline, &ctx);
+    }
+
+    return BYTEHOOK_CALL_PREV(hooked_dl_iterate_phdr, callback, data);
+}
+
+// ============================================================================
 // Hook Registration (Hybrid: Dobby Inline Hooks + ByteHook PLT/GOT)
 // ============================================================================
+
+struct ExecRange {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
 
 struct ModuleLookupCtx {
     const char *target_name;
     uintptr_t base;
+    std::vector<ExecRange> exec_ranges;
 };
+
+static bool matches_module_name(const char *dlpi_name, const char *target_name) {
+    if (!dlpi_name || !target_name || target_name[0] == '\0') return false;
+    if (std::strcmp(dlpi_name, target_name) == 0) return true;
+    const char *base = std::strrchr(dlpi_name, '/');
+    return std::strcmp(base ? (base + 1) : dlpi_name, target_name) == 0;
+}
 
 static int dl_phdr_find_module_cb(struct dl_phdr_info *info, size_t /* size */, void *data) {
     auto *ctx = static_cast<ModuleLookupCtx *>(data);
     if (!ctx || !ctx->target_name || !info || !info->dlpi_name) return 0;
-    if (std::strstr(info->dlpi_name, ctx->target_name) != nullptr) {
+    if (matches_module_name(info->dlpi_name, ctx->target_name)) {
         ctx->base = static_cast<uintptr_t>(info->dlpi_addr);
+        ctx->exec_ranges.clear();
+        for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+            const auto &ph = info->dlpi_phdr[i];
+            if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && ph.p_memsz > 0) {
+                uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr) + static_cast<uintptr_t>(ph.p_vaddr);
+                uintptr_t end = start + static_cast<uintptr_t>(ph.p_memsz);
+                if (end > start) {
+                    ctx->exec_ranges.push_back(ExecRange{start, end});
+                }
+            }
+        }
         return 1;
     }
     return 0;
 }
 
-static uintptr_t find_module_base(const char *module_name) {
-    if (!module_name || module_name[0] == '\0') return 0;
-    ModuleLookupCtx ctx{module_name, 0};
-    dl_iterate_phdr(dl_phdr_find_module_cb, &ctx);
-    return ctx.base;
+static bool find_module_info(const char *module_name, ModuleLookupCtx &out) {
+    if (!module_name || module_name[0] == '\0') return false;
+    out.target_name = module_name;
+    out.base = 0;
+    out.exec_ranges.clear();
+    dl_iterate_phdr(dl_phdr_find_module_cb, &out);
+    return out.base != 0;
+}
+
+static bool is_range_executable(const ModuleLookupCtx &mod, uintptr_t addr, size_t len) {
+    if (len == 0) return false;
+    uintptr_t end = addr + len;
+    if (end < addr) return false;
+    for (const auto &r : mod.exec_ranges) {
+        if (addr >= r.start && end <= r.end) return true;
+    }
+    return false;
 }
 
 // Dobby trampoline originals for critical libc targets (avoids dlsym/internal PLT bypass)
@@ -935,8 +1095,13 @@ static void (*g_dobby_orig_prop_read_cb)(
         void *cookie) = nullptr;
 static int (*g_dobby_orig_openat)(int dirfd, const char *pathname, int flags, mode_t mode) = nullptr;
 static ssize_t (*g_dobby_orig_readlinkat)(int dirfd, const char *pathname, char *buf, size_t bufsiz) = nullptr;
-static int (*g_dobby_orig_fstat)(int fd, struct stat *statbuf) = nullptr;
+static int (*g_dobby_orig_close)(int fd) = nullptr;
 static int (*g_dobby_orig_fstatfs)(int fd, struct statfs *buf) = nullptr;
+
+static int dobby_hooked_close(int fd) {
+    unregister_virtual_proc_fd(fd);
+    return g_dobby_orig_close(fd);
+}
 
 static void dobby_hooked_prop_read_cb(
         const prop_info *pi,
@@ -1006,7 +1171,7 @@ static int dobby_hooked_fstat(int fd, struct stat *statbuf) {
     if (ret == 0 && statbuf != nullptr &&
         g_active.load(std::memory_order_acquire) &&
         g_hide_proc_and_root.load(std::memory_order_relaxed) &&
-        is_virtual_proc_fd(fd)) {
+        is_virtual_proc_fd(fd, statbuf)) {
         statbuf->st_size = 0;
         statbuf->st_blocks = 0;
     }
@@ -1059,74 +1224,96 @@ static void install_native_hooks_once() {
     dobby_enable_near_branch_trampoline();
 
     int initStatus = bytehook_init(BYTEHOOK_MODE_AUTOMATIC, false);
-    if (initStatus != BYTEHOOK_STATUS_CODE_OK) {
-        LOGE("bytehook_init failed with status: %d", initStatus);
-        return;
+    const bool bytehook_ok = (initStatus == BYTEHOOK_STATUS_CODE_OK);
+    if (bytehook_ok) {
+        // Never rewrite PLT/GOT entries inside our own library or ByteHook itself
+        bytehook_add_ignore("libreshift_spoofer_native.so");
+        bytehook_add_ignore("libbytehook.so");
+    } else {
+        LOGE("bytehook_init failed with status: %d (continuing with Dobby inline hooks only)", initStatus);
     }
-
-    // Never rewrite PLT/GOT entries inside our own library or ByteHook itself
-    bytehook_add_ignore("libreshift_spoofer_native.so");
-    bytehook_add_ignore("libbytehook.so");
 
     int dobby_installed = 0;
     int bytehook_installed = 0;
 
     // 1. System properties (inline hook for callback to resist dlsym/internal libc bypass)
-    install_hook("__system_property_get", reinterpret_cast<void *>(hooked_system_property_get), bytehook_installed);
+    if (bytehook_ok) {
+        install_hook("__system_property_get", reinterpret_cast<void *>(hooked_system_property_get), bytehook_installed);
+    }
     if (!install_dobby_hook("libc.so", "__system_property_read_callback",
                             reinterpret_cast<void *>(dobby_hooked_prop_read_cb),
                             reinterpret_cast<void **>(&g_dobby_orig_prop_read_cb),
-                            dobby_installed)) {
+                            dobby_installed) && bytehook_ok) {
         install_hook("__system_property_read_callback", reinterpret_cast<void *>(hooked_system_property_read_callback), bytehook_installed);
     }
-    install_hook("__system_property_read", reinterpret_cast<void *>(hooked_system_property_read), bytehook_installed);
+    if (bytehook_ok) {
+        install_hook("__system_property_read", reinterpret_cast<void *>(hooked_system_property_read), bytehook_installed);
+    }
 
     // 2. Native GPU (GLES / EGL / Vulkan)
-    install_hook("glGetString", reinterpret_cast<void *>(hooked_glGetString), bytehook_installed);
-    install_hook("eglQueryString", reinterpret_cast<void *>(hooked_eglQueryString), bytehook_installed);
-    install_hook("vkGetPhysicalDeviceProperties", reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties), bytehook_installed);
+    if (bytehook_ok) {
+        install_hook("glGetString", reinterpret_cast<void *>(hooked_glGetString), bytehook_installed);
+        install_hook("eglQueryString", reinterpret_cast<void *>(hooked_eglQueryString), bytehook_installed);
+        install_hook("vkGetPhysicalDeviceProperties", reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties), bytehook_installed);
+    }
 
     // 3. /proc & Root path stealth (Dobby inline hooks on critical libc entry points, ByteHook fallback)
     if (!install_dobby_hook("libc.so", "openat",
                             reinterpret_cast<void *>(dobby_hooked_openat),
                             reinterpret_cast<void **>(&g_dobby_orig_openat),
-                            dobby_installed)) {
+                            dobby_installed) && bytehook_ok) {
         install_hook("openat", reinterpret_cast<void *>(hooked_openat), bytehook_installed);
     }
-    install_hook("open", reinterpret_cast<void *>(hooked_open), bytehook_installed);
-    install_hook("fopen", reinterpret_cast<void *>(hooked_fopen), bytehook_installed);
-    install_hook("access", reinterpret_cast<void *>(hooked_access), bytehook_installed);
-    install_hook("faccessat", reinterpret_cast<void *>(hooked_faccessat), bytehook_installed);
-    install_hook("stat", reinterpret_cast<void *>(hooked_stat), bytehook_installed);
-    install_hook("lstat", reinterpret_cast<void *>(hooked_lstat), bytehook_installed);
-    install_hook("fstatat", reinterpret_cast<void *>(hooked_fstatat), bytehook_installed);
-    install_hook("readlink", reinterpret_cast<void *>(hooked_readlink), bytehook_installed);
+    if (bytehook_ok) {
+        install_hook("open", reinterpret_cast<void *>(hooked_open), bytehook_installed);
+        install_hook("fopen", reinterpret_cast<void *>(hooked_fopen), bytehook_installed);
+        install_hook("access", reinterpret_cast<void *>(hooked_access), bytehook_installed);
+        install_hook("faccessat", reinterpret_cast<void *>(hooked_faccessat), bytehook_installed);
+        install_hook("stat", reinterpret_cast<void *>(hooked_stat), bytehook_installed);
+        install_hook("lstat", reinterpret_cast<void *>(hooked_lstat), bytehook_installed);
+        install_hook("fstatat", reinterpret_cast<void *>(hooked_fstatat), bytehook_installed);
+        install_hook("readlink", reinterpret_cast<void *>(hooked_readlink), bytehook_installed);
+    }
     if (!install_dobby_hook("libc.so", "readlinkat",
                             reinterpret_cast<void *>(dobby_hooked_readlinkat),
                             reinterpret_cast<void **>(&g_dobby_orig_readlinkat),
-                            dobby_installed)) {
+                            dobby_installed) && bytehook_ok) {
         install_hook("readlinkat", reinterpret_cast<void *>(hooked_readlinkat), bytehook_installed);
     }
-    install_hook("close", reinterpret_cast<void *>(hooked_close), bytehook_installed);
-    install_hook("dup", reinterpret_cast<void *>(hooked_dup), bytehook_installed);
-    install_hook("dup2", reinterpret_cast<void *>(hooked_dup2), bytehook_installed);
-    install_hook("dup3", reinterpret_cast<void *>(hooked_dup3), bytehook_installed);
-    install_hook("fcntl", reinterpret_cast<void *>(hooked_fcntl), bytehook_installed);
+    if (!install_dobby_hook("libc.so", "close",
+                            reinterpret_cast<void *>(dobby_hooked_close),
+                            reinterpret_cast<void **>(&g_dobby_orig_close),
+                            dobby_installed) && bytehook_ok) {
+        install_hook("close", reinterpret_cast<void *>(hooked_close), bytehook_installed);
+    }
+    if (bytehook_ok) {
+        install_hook("dup", reinterpret_cast<void *>(hooked_dup), bytehook_installed);
+        install_hook("dup2", reinterpret_cast<void *>(hooked_dup2), bytehook_installed);
+        install_hook("dup3", reinterpret_cast<void *>(hooked_dup3), bytehook_installed);
+        install_hook("fcntl", reinterpret_cast<void *>(hooked_fcntl), bytehook_installed);
+    }
     if (!install_dobby_hook("libc.so", "fstat",
                             reinterpret_cast<void *>(dobby_hooked_fstat),
                             reinterpret_cast<void **>(&g_dobby_orig_fstat),
-                            dobby_installed)) {
+                            dobby_installed) && bytehook_ok) {
         install_hook("fstat", reinterpret_cast<void *>(hooked_fstat), bytehook_installed);
     }
     if (!install_dobby_hook("libc.so", "fstatfs",
                             reinterpret_cast<void *>(dobby_hooked_fstatfs),
                             reinterpret_cast<void **>(&g_dobby_orig_fstatfs),
-                            dobby_installed)) {
+                            dobby_installed) && bytehook_ok) {
         install_hook("fstatfs", reinterpret_cast<void *>(hooked_fstatfs), bytehook_installed);
     }
 
-    // 4. Kernel uname sanitization
-    install_hook("uname", reinterpret_cast<void *>(hooked_uname), bytehook_installed);
+    // 4. Kernel uname sanitization & dl_iterate_phdr filtering (PLT/GOT)
+    if (bytehook_ok) {
+#if !defined(__LP64__)
+        install_hook("open64", reinterpret_cast<void *>(hooked_open), bytehook_installed);
+        install_hook("fopen64", reinterpret_cast<void *>(hooked_fopen), bytehook_installed);
+#endif
+        install_hook("uname", reinterpret_cast<void *>(hooked_uname), bytehook_installed);
+        install_hook("dl_iterate_phdr", reinterpret_cast<void *>(hooked_dl_iterate_phdr), bytehook_installed);
+    }
 
     g_hooks_installed = ((dobby_installed + bytehook_installed) > 0);
     if (g_hooks_installed) {
@@ -1156,16 +1343,33 @@ Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_nativeDobbyPatchCode(
 
     const char *mod_cstr = env->GetStringUTFChars(moduleName, nullptr);
     if (!mod_cstr) return JNI_FALSE;
-    uintptr_t base = find_module_base(mod_cstr);
+    ModuleLookupCtx mod;
+    bool found = find_module_info(mod_cstr, mod);
     env->ReleaseStringUTFChars(moduleName, mod_cstr);
-    if (base == 0) return JNI_FALSE;
+    if (!found || mod.base == 0) return JNI_FALSE;
 
     jsize len = env->GetArrayLength(patchBytes);
     if (len <= 0) return JNI_FALSE;
+
+    uintptr_t target_addr = mod.base + static_cast<uintptr_t>(rva);
+    if (target_addr < mod.base) return JNI_FALSE;
+#if defined(__aarch64__)
+    if ((target_addr & 0x3u) != 0) {
+        LOGW("nativeDobbyPatchCode rejected unaligned ARM64 target 0x%llx",
+             static_cast<unsigned long long>(target_addr));
+        return JNI_FALSE;
+    }
+#endif
+    if (!is_range_executable(mod, target_addr, static_cast<size_t>(len))) {
+        LOGW("nativeDobbyPatchCode rejected out-of-bounds target 0x%llx (len=%d)",
+             static_cast<unsigned long long>(target_addr), static_cast<int>(len));
+        return JNI_FALSE;
+    }
+
     std::vector<uint8_t> buf(static_cast<size_t>(len));
     env->GetByteArrayRegion(patchBytes, 0, len, reinterpret_cast<jbyte *>(buf.data()));
 
-    void *target = reinterpret_cast<void *>(base + static_cast<uintptr_t>(rva));
+    void *target = reinterpret_cast<void *>(target_addr);
     int rc = DobbyCodePatch(target, buf.data(), static_cast<uint32_t>(len));
     return (rc == 0) ? JNI_TRUE : JNI_FALSE;
 }
@@ -1217,13 +1421,37 @@ Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_initNativeSpoofer(
         g_config.glVendor = get_str(glVendor);
         g_config.glRenderer = get_str(glRenderer);
 
-        std::memset(g_gl_vendor_buf, 0, sizeof(g_gl_vendor_buf));
-        std::strncpy(g_gl_vendor_buf, g_config.glVendor.c_str(), sizeof(g_gl_vendor_buf) - 1);
+        // Parse buildId & incremental from `brand/product/device:release/id/incremental:type/tags`
+        g_config.buildId.clear();
+        g_config.incremental.clear();
+        const size_t first_colon = g_config.fingerprint.find(':');
+        if (first_colon != std::string::npos) {
+            const size_t second_colon = g_config.fingerprint.find(':', first_colon + 1);
+            std::string middle = (second_colon != std::string::npos)
+                    ? g_config.fingerprint.substr(first_colon + 1, second_colon - first_colon - 1)
+                    : g_config.fingerprint.substr(first_colon + 1);
+            const size_t slash1 = middle.find('/');
+            if (slash1 != std::string::npos) {
+                const size_t slash2 = middle.find('/', slash1 + 1);
+                if (slash2 != std::string::npos) {
+                    g_config.buildId = middle.substr(slash1 + 1, slash2 - slash1 - 1);
+                    g_config.incremental = middle.substr(slash2 + 1);
+                } else {
+                    g_config.buildId = middle.substr(slash1 + 1);
+                }
+            }
+        }
 
-        std::memset(g_gl_renderer_buf, 0, sizeof(g_gl_renderer_buf));
-        std::strncpy(g_gl_renderer_buf, g_config.glRenderer.c_str(), sizeof(g_gl_renderer_buf) - 1);
+        const size_t slot = (g_gl_slot_index++) % kGlBufSlots;
+        std::memset(g_gl_vendor_slots[slot], 0, sizeof(g_gl_vendor_slots[slot]));
+        std::strncpy(g_gl_vendor_slots[slot], g_config.glVendor.c_str(), sizeof(g_gl_vendor_slots[slot]) - 1);
 
-        g_vk_vendor_id = infer_vulkan_vendor_id(g_config.glVendor, g_config.glRenderer);
+        std::memset(g_gl_renderer_slots[slot], 0, sizeof(g_gl_renderer_slots[slot]));
+        std::strncpy(g_gl_renderer_slots[slot], g_config.glRenderer.c_str(), sizeof(g_gl_renderer_slots[slot]) - 1);
+
+        g_gl_vendor_ptr.store(g_gl_vendor_slots[slot], std::memory_order_release);
+        g_gl_renderer_ptr.store(g_gl_renderer_slots[slot], std::memory_order_release);
+        g_vk_vendor_id.store(infer_vulkan_vendor_id(g_config.glVendor, g_config.glRenderer), std::memory_order_relaxed);
 
         g_spoof_gpu.store(spoofGpu == JNI_TRUE, std::memory_order_relaxed);
         g_hide_proc_and_root.store(hideProcAndRoot == JNI_TRUE, std::memory_order_relaxed);
@@ -1234,10 +1462,18 @@ Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_initNativeSpoofer(
     LOGI("Native Spoofer 2.0 Configured: %s %s (GPU: %s / %s, ProcHide=%d, VerifiedBoot=%d)",
          g_config.brand.c_str(),
          g_config.model.c_str(),
-         g_gl_vendor_buf,
-         g_gl_renderer_buf,
+         g_gl_vendor_ptr.load(std::memory_order_acquire) ? g_gl_vendor_ptr.load(std::memory_order_acquire) : "",
+         g_gl_renderer_ptr.load(std::memory_order_acquire) ? g_gl_renderer_ptr.load(std::memory_order_acquire) : "",
          hideProcAndRoot == JNI_TRUE ? 1 : 0,
          spoofVerifiedBoot == JNI_TRUE ? 1 : 0);
 
     install_native_hooks_once();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_ox_fzer0x_snakeloader_xposed_FingerprintSpooferHook_disableNativeSpoofer(
+        JNIEnv * /* env */,
+        jclass /* clazz */) {
+    g_active.store(false, std::memory_order_release);
+    LOGI("Native Spoofer 2.0 deactivated");
 }

@@ -34,7 +34,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"))
+            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a"))
         }
 
         externalNativeBuild {
@@ -74,6 +74,7 @@ android {
     packaging {
         jniLibs {
             pickFirsts += "**/libbytehook.so"
+            pickFirsts += "**/libshadowhook.so"
         }
     }
 }
@@ -102,6 +103,7 @@ dependencies {
     implementation(libs.xz)
 
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("io.github.libxposed:service:102.0.0")
     compileOnly("de.robv.android.xposed:api:82")
 
     testImplementation(libs.junit)

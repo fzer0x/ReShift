@@ -851,11 +851,16 @@ class Il2CppViewModel(
         val tempFile = File(context.cacheDir, "dobby_deploy_${pkg}.json")
 
         return try {
+            val runtimeResult = stageHookRuntimeLibraries(context)
+            if (runtimeResult.isFailure) {
+                return Result.failure(runtimeResult.exceptionOrNull() ?: RuntimeException("Failed to stage hook runtime"))
+            }
             tempFile.writeText(json)
             val cmd = "mkdir -p $remoteDir && chmod 700 $remoteDir && " +
                 "cp -f ${InputValidator.escapeShellInput(tempFile.absolutePath)} ${InputValidator.escapeShellInput(remotePath)}.tmp && " +
                 "chmod 600 ${InputValidator.escapeShellInput(remotePath)}.tmp && " +
-                "mv -f ${InputValidator.escapeShellInput(remotePath)}.tmp ${InputValidator.escapeShellInput(remotePath)}"
+                "mv -f ${InputValidator.escapeShellInput(remotePath)}.tmp ${InputValidator.escapeShellInput(remotePath)} && " +
+                "restorecon ${InputValidator.escapeShellInput(remotePath)} 2>/dev/null || true"
             val res = ShellExecutor.execute(cmd, useRoot = true)
             if (res.isSuccess) {
                 Result.success(remotePath)
@@ -867,6 +872,85 @@ class Il2CppViewModel(
             Result.failure(e)
         } finally {
             runCatching { tempFile.delete() }
+        }
+    }
+
+    /**
+     * Stages ABI-specific `libreshift_hook_runtime.so` binaries into `/data/adb/reshift/`
+     * so the Zygisk companion (`resolve_hook_runtime_source()`) can load them for Zero-Frida profiles.
+     */
+    private fun stageHookRuntimeLibraries(context: Context): Result<Int> {
+        val libName = "libreshift_hook_runtime.so"
+        val abiTargets = mapOf(
+            "arm64-v8a" to "/data/adb/reshift/libreshift_hook_runtime-arm64.so",
+            "armeabi-v7a" to "/data/adb/reshift/libreshift_hook_runtime-arm.so",
+            "x86_64" to "/data/adb/reshift/libreshift_hook_runtime-x86_64.so",
+            "x86" to "/data/adb/reshift/libreshift_hook_runtime-x86.so"
+        )
+        val apkPaths = buildList {
+            context.applicationInfo.sourceDir?.let { add(it) }
+            context.applicationInfo.splitSourceDirs?.let { addAll(it) }
+        }
+
+        val stagedTargets = mutableSetOf<String>()
+        var stagedCount = 0
+
+        for (apkPath in apkPaths) {
+            val apkFile = File(apkPath)
+            if (!apkFile.exists()) continue
+            runCatching {
+                java.util.zip.ZipFile(apkFile).use { zip ->
+                    for ((abi, remoteDst) in abiTargets) {
+                        if (remoteDst in stagedTargets) continue
+                        val entry = zip.getEntry("lib/$abi/$libName") ?: continue
+                        val tmpFile = File(context.cacheDir, "rh_rt_${abi}.so")
+                        try {
+                            zip.getInputStream(entry).use { input ->
+                                tmpFile.outputStream().use { output -> input.copyTo(output) }
+                            }
+                            val cmd = "mkdir -p /data/adb/reshift && chmod 700 /data/adb/reshift && " +
+                                "cp -f ${InputValidator.escapeShellInput(tmpFile.absolutePath)} ${InputValidator.escapeShellInput(remoteDst)}.tmp && " +
+                                "chmod 700 ${InputValidator.escapeShellInput(remoteDst)}.tmp && " +
+                                "mv -f ${InputValidator.escapeShellInput(remoteDst)}.tmp ${InputValidator.escapeShellInput(remoteDst)} && " +
+                                "restorecon ${InputValidator.escapeShellInput(remoteDst)} 2>/dev/null || true"
+                            val res = ShellExecutor.execute(cmd, useRoot = true)
+                            if (res.isSuccess) {
+                                stagedTargets.add(remoteDst)
+                                stagedCount++
+                            }
+                        } finally {
+                            runCatching { tmpFile.delete() }
+                        }
+                    }
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Failed inspecting APK $apkPath for $libName", e)
+            }
+        }
+
+        // Fallback: extracted nativeLibraryDir if split/base APK didn't contain an entry
+        if (stagedCount == 0) {
+            val nativeDir = context.applicationInfo.nativeLibraryDir
+            if (!nativeDir.isNullOrBlank()) {
+                val direct = File(nativeDir, libName)
+                if (direct.exists()) {
+                    val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull()
+                    val remoteDst = abiTargets[primaryAbi] ?: "/data/adb/reshift/libreshift_hook_runtime.so"
+                    val cmd = "mkdir -p /data/adb/reshift && chmod 700 /data/adb/reshift && " +
+                        "cp -f ${InputValidator.escapeShellInput(direct.absolutePath)} ${InputValidator.escapeShellInput(remoteDst)}.tmp && " +
+                        "chmod 700 ${InputValidator.escapeShellInput(remoteDst)}.tmp && " +
+                        "mv -f ${InputValidator.escapeShellInput(remoteDst)}.tmp ${InputValidator.escapeShellInput(remoteDst)} && " +
+                        "restorecon ${InputValidator.escapeShellInput(remoteDst)} 2>/dev/null || true"
+                    val res = ShellExecutor.execute(cmd, useRoot = true)
+                    if (res.isSuccess) stagedCount++
+                }
+            }
+        }
+
+        return if (stagedCount > 0) {
+            Result.success(stagedCount)
+        } else {
+            Result.failure(IllegalStateException("Could not find or stage $libName from APK or nativeLibraryDir"))
         }
     }
 

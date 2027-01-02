@@ -327,14 +327,46 @@ fun AppListItem(app: AppInfo, scriptManager: ScriptManager, onClick: () -> Unit)
 
 suspend fun loadInstalledApps(context: Context, includeSystemApps: Boolean = false): List<AppInfo> = withContext(Dispatchers.IO) {
     val pm = context.packageManager
-    val packages = pm.getInstalledApplications(PackageManager.MATCH_ALL)
-    packages.filter { appInfo ->
-        appInfo.packageName != context.packageName &&
-        (includeSystemApps || (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0)
-    }.map { appInfo ->
-        val label = pm.getApplicationLabel(appInfo).toString()
-        val icon = try { pm.getApplicationIcon(appInfo) } catch (e: Exception) { null }
+    val resultByPkg = LinkedHashMap<String, AppInfo>()
+
+    val packages = runCatching { pm.getInstalledApplications(PackageManager.MATCH_ALL) }
+        .getOrElse { runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList()) }
+
+    for (appInfo in packages) {
+        if (appInfo.packageName == context.packageName) continue
         val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-        AppInfo(appInfo.packageName, label, icon, isSystem)
-    }.sortedBy { it.label.lowercase() }
+        if (!includeSystemApps && isSystem) continue
+        val label = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(appInfo.packageName)
+        val icon = runCatching { pm.getApplicationIcon(appInfo) }.getOrNull()
+        resultByPkg[appInfo.packageName] = AppInfo(appInfo.packageName, label, icon, isSystem)
+    }
+
+    // Root fallback: merge user packages from `pm list packages -3` in case a privacy module
+    // (e.g. HideMyApplist) filtered PackageManager.getInstalledApplications().
+    if (ox.fzer0x.snakeloader.utils.ShellExecutor.isRootAvailable()) {
+        val cmd = if (includeSystemApps) "pm list packages" else "pm list packages -3"
+        val shellOut = runCatching {
+            ox.fzer0x.snakeloader.utils.ShellExecutor.execute(cmd, useRoot = true).stdout
+        }.getOrNull()
+        if (!shellOut.isNullOrBlank()) {
+            shellOut.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("package:") }
+                .map { it.removePrefix("package:").trim() }
+                .filter { it.isNotEmpty() && it != context.packageName && it !in resultByPkg }
+                .forEach { pkg ->
+                    val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+                    val label = if (appInfo != null) {
+                        runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkg)
+                    } else {
+                        pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                    }
+                    val icon = if (appInfo != null) runCatching { pm.getApplicationIcon(appInfo) }.getOrNull() else null
+                    val isSystem = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    resultByPkg[pkg] = AppInfo(pkg, label, icon, isSystem)
+                }
+        }
+    }
+
+    resultByPkg.values.sortedBy { it.label.lowercase() }
 }

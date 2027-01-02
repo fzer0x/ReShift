@@ -12,7 +12,7 @@ kotlin = "2.4.10"
 composeBom = "2026.06.01"
 koin = "4.0.0"
 libsu = "6.0.0"
-bytehook = "1.0.10"
+bytehook = "1.1.2"
 apksig = "9.5.3"
 xz = "1.13"
 

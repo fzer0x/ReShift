@@ -5,6 +5,7 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import java.io.File
+import ox.fzer0x.snakeloader.utils.AssetScriptResolver
 
 class ScriptManager(private val context: Context) {
     companion object {
@@ -41,25 +42,18 @@ class ScriptManager(private val context: Context) {
         var modified = false
         _scripts.forEachIndexed { index, script ->
             var updatedContent = script.content
+            var updatedPath = script.path
             if (script.id.startsWith("reshift/") || script.repository == "ReShift Modules" || script.path.isNotBlank()) {
                 val origPath = if (script.path.isNotBlank()) script.path else script.id.removePrefix("reshift/")
-                val cleanPath = origPath.replace("MOD - GAME/", "GAMES/")
-                val candidates = listOf(
-                    cleanPath,
-                    origPath,
-                    "GAMES/" + cleanPath.substringAfterLast("/"),
-                    "DEVELOPMENT/" + cleanPath.substringAfterLast("/")
-                )
-                for (cand in candidates) {
-                    try {
-                        val latestAssetContent = context.assets.open("ReShiftModules/$cand").bufferedReader().use { it.readText() }
-                        if (latestAssetContent.isNotBlank() && latestAssetContent != script.content) {
-                            updatedContent = latestAssetContent
-                            modified = true
-                            Log.i(TAG, "Syncing updated asset module to cache: ReShiftModules/$cand")
-                            break
-                        }
-                    } catch (_: Exception) {}
+                val resolvedAsset = AssetScriptResolver.resolveAssetContent(context, origPath)
+                if (resolvedAsset != null) {
+                    val (latestAssetContent, resolvedPath) = resolvedAsset
+                    if (latestAssetContent.isNotBlank() && (latestAssetContent != script.content || script.path != resolvedPath)) {
+                        updatedContent = latestAssetContent
+                        updatedPath = resolvedPath
+                        modified = true
+                        Log.i(TAG, "Syncing updated asset module to cache: ReShiftModules/$resolvedPath")
+                    }
                 }
             }
 
@@ -77,17 +71,72 @@ class ScriptManager(private val context: Context) {
                 scriptParams = if (script.metadata.scriptParams.isNotEmpty()) script.metadata.scriptParams else extractedMetadata.scriptParams
             )
 
-            if (updatedContent != script.content || script.metadata != mergedMetadata || script.description != newDescription) {
-                _scripts[index] = script.copy(content = updatedContent, metadata = mergedMetadata, description = newDescription)
+            if (updatedContent != script.content || updatedPath != script.path || script.metadata != mergedMetadata || script.description != newDescription) {
+                _scripts[index] = script.copy(
+                    content = updatedContent,
+                    path = updatedPath,
+                    metadata = mergedMetadata,
+                    description = newDescription
+                )
                 modified = true
             }
         }
+        syncAssetModulesWithCache()
         if (modified) saveToFile(scriptsFile, _scripts)
 
         val assignmentData = loadMap<String, List<String>>(assignmentsFile, object : TypeToken<Map<String, List<String>>>() {}.type)
         _assignments = assignmentData.mapValues { it.value.toMutableSet() }.toMutableMap()
         _recent = loadList(recentFile, object : TypeToken<List<String>>() {}.type)
         _recentApps = loadList(recentAppsFile, object : TypeToken<List<String>>() {}.type)
+    }
+
+    fun syncAssetModulesWithCache() {
+        try {
+            val assetModules = listAssetScripts()
+            var modified = false
+            for (assetPath in assetModules) {
+                val resolved = AssetScriptResolver.resolveAssetContent(context, assetPath) ?: continue
+                val (content, cleanPath) = resolved
+                val scriptId = "reshift/$cleanPath"
+
+                val existingIndex = _scripts.indexOfFirst {
+                    it.id == scriptId ||
+                    it.path == cleanPath ||
+                    (it.path.substringAfterLast("/") == cleanPath.substringAfterLast("/") && (it.repository == "ReShift Modules" || it.id.startsWith("reshift/")))
+                }
+
+                val result = extractMetadata(content)
+                val extractedName = result["name"] as? String
+                val extractedMetadata = result["metadata"] as ModuleMetadata
+                val description = (result["description"] as? String) ?: "Module from ReShift asset repository"
+
+                if (existingIndex != -1) {
+                    val existing = _scripts[existingIndex]
+                    if (existing.content != content || existing.path != cleanPath) {
+                        val mergedMetadata = extractedMetadata.copy(
+                            runtime = existing.metadata.runtime ?: extractedMetadata.runtime,
+                            useNoPause = existing.metadata.useNoPause ?: extractedMetadata.useNoPause,
+                            useExceptorOff = existing.metadata.useExceptorOff ?: extractedMetadata.useExceptorOff,
+                            scriptParams = if (existing.metadata.scriptParams.isNotEmpty()) existing.metadata.scriptParams else extractedMetadata.scriptParams
+                        )
+                        _scripts[existingIndex] = existing.copy(
+                            id = scriptId,
+                            path = cleanPath,
+                            content = content,
+                            metadata = mergedMetadata,
+                            description = description
+                        )
+                        modified = true
+                        Log.i(TAG, "Updated cached module from asset: $cleanPath")
+                    }
+                }
+            }
+            if (modified) {
+                saveToFile(scriptsFile, _scripts)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to sync asset modules with cache", e)
+        }
     }
 
     private fun <T> loadList(file: File, type: java.lang.reflect.Type): MutableList<T> {
@@ -193,62 +242,15 @@ class ScriptManager(private val context: Context) {
     }
 
     fun listAssetScripts(): List<String> {
-        return try {
-            val result = mutableListOf<String>()
-            fun scanDir(path: String, relativePath: String = "") {
-                val items = context.assets.list(path) ?: emptyArray()
-                Log.d(TAG, "Scanning path: $path (relative: $relativePath), found ${items.size} items")
-                
-                for (item in items) {
-                    val itemRelativePath = if (relativePath.isEmpty()) item else "$relativePath/$item"
-                    val fullPath = if (path == "ReShiftModules") "ReShiftModules/$item" else "$path/$item"
-                    
-                    try {
-                        val subItems = context.assets.list(fullPath)
-                        if (subItems != null && subItems.isNotEmpty()) {
-                            Log.d(TAG, "Found subdirectory: $itemRelativePath with ${subItems.size} items")
-                            scanDir(fullPath, itemRelativePath)
-                        } else if (item.endsWith(".js")) {
-                            Log.d(TAG, "Found JS file: $itemRelativePath")
-                            result.add(itemRelativePath)
-                        }
-                    } catch (e: Exception) {
-                        Log.d(TAG, "Exception checking $fullPath: ${e.message}")
-                        if (item.endsWith(".js")) {
-                            result.add(itemRelativePath)
-                        }
-                    }
-                }
-            }
-            scanDir("ReShiftModules")
-            Log.d(TAG, "Total scripts found: ${result.size}")
-            result
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to list ReShiftModules", e)
-            emptyList()
-        }
+        return AssetScriptResolver.listBundledScriptNames(context)
     }
 
     fun importScriptFromAsset(fileName: String) {
         try {
-            val cleanPath = fileName.replace("MOD - GAME/", "GAMES/")
-            val candidates = listOf(
-                cleanPath,
-                fileName,
-                "GAMES/" + cleanPath.substringAfterLast("/"),
-                "DEVELOPMENT/" + cleanPath.substringAfterLast("/")
-            )
-            var content: String? = null
-            var finalPath = cleanPath
-            for (cand in candidates) {
-                try {
-                    content = context.assets.open("ReShiftModules/$cand").bufferedReader().use { it.readText() }
-                    finalPath = cand
-                    break
-                } catch (_: Exception) {}
-            }
-            if (content != null) {
-                importScriptFromReShift(finalPath, content)
+            val resolved = AssetScriptResolver.resolveAssetContent(context, fileName)
+            if (resolved != null) {
+                val (content, cleanPath) = resolved
+                importScriptFromReShift(cleanPath, content)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import script from ReShiftModules", e)

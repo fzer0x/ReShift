@@ -1,12 +1,14 @@
 package ox.fzer0x.snakeloader.ui.screens
 
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
@@ -14,13 +16,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import ox.fzer0x.snakeloader.GitHubApiService
 import ox.fzer0x.snakeloader.ModuleMetadata
 import ox.fzer0x.snakeloader.ReShiftModuleFile
@@ -31,6 +36,7 @@ import ox.fzer0x.snakeloader.ui.components.ReShiftCard
 import ox.fzer0x.snakeloader.ui.components.ReShiftChipShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftDialogShape
 import ox.fzer0x.snakeloader.ui.components.ReShiftTopAppBar
+import ox.fzer0x.snakeloader.ui.theme.SuccessGreen
 
 private data class ModuleMetadataDisplay(
     val file: ReShiftModuleFile,
@@ -39,6 +45,98 @@ private data class ModuleMetadataDisplay(
     val description: String?,
     val content: String? = null
 )
+
+private class ModuleTreeNode(
+    val name: String,
+    val fullPath: String,
+    val subFolders: MutableMap<String, ModuleTreeNode> = sortedMapOf(String.CASE_INSENSITIVE_ORDER),
+    val files: MutableList<ReShiftModuleFile> = mutableListOf()
+) {
+    val totalModuleCount: Int
+        get() = files.size + subFolders.values.sumOf { it.totalModuleCount }
+}
+
+private sealed interface AssetTreeRow {
+    val key: String
+    val depth: Int
+
+    data class FolderRow(
+        val node: ModuleTreeNode,
+        override val depth: Int,
+        val isExpanded: Boolean,
+        val installedCount: Int
+    ) : AssetTreeRow {
+        override val key: String = "dir:${node.fullPath}"
+    }
+
+    data class FileRow(
+        val module: ReShiftModuleFile,
+        override val depth: Int
+    ) : AssetTreeRow {
+        override val key: String = "file:${module.path}"
+    }
+}
+
+private fun buildModuleTree(modules: List<ReShiftModuleFile>): ModuleTreeNode {
+    val root = ModuleTreeNode(name = "", fullPath = "")
+    for (module in modules) {
+        val folderPath = module.folder.trim('/')
+        if (folderPath.isEmpty()) {
+            root.files.add(module)
+        } else {
+            val segments = folderPath.split("/").filter { it.isNotEmpty() }
+            var current = root
+            var builtPath = ""
+            for (segment in segments) {
+                builtPath = if (builtPath.isEmpty()) segment else "$builtPath/$segment"
+                current = current.subFolders.getOrPut(segment) {
+                    ModuleTreeNode(name = segment, fullPath = builtPath)
+                }
+            }
+            current.files.add(module)
+        }
+    }
+    return root
+}
+
+private fun countInstalledInNode(node: ModuleTreeNode, installedPaths: Set<String>): Int {
+    val direct = node.files.count { it.path in installedPaths }
+    val nested = node.subFolders.values.sumOf { countInstalledInNode(it, installedPaths) }
+    return direct + nested
+}
+
+private fun flattenVisibleTree(
+    node: ModuleTreeNode,
+    depth: Int,
+    expandedFolders: Set<String>,
+    forceExpandAll: Boolean,
+    installedPaths: Set<String>,
+    out: MutableList<AssetTreeRow>
+) {
+    for (subFolder in node.subFolders.values) {
+        val isExpanded = forceExpandAll || subFolder.fullPath in expandedFolders
+        val installedCount = countInstalledInNode(subFolder, installedPaths)
+        out.add(AssetTreeRow.FolderRow(subFolder, depth, isExpanded, installedCount))
+        if (isExpanded) {
+            flattenVisibleTree(subFolder, depth + 1, expandedFolders, forceExpandAll, installedPaths, out)
+        }
+    }
+    for (file in node.files.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.fileName })) {
+        out.add(AssetTreeRow.FileRow(file, depth))
+    }
+}
+
+private fun formatFileSize(bytes: Long): String? {
+    if (bytes <= 0L) return null
+    return when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+}
+
+private const val FILTER_ALL = "__ALL__"
+private const val FILTER_INSTALLED = "__INSTALLED__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -49,33 +147,66 @@ fun AssetBrowserScreen(
 ) {
     var rawModules by remember { mutableStateOf<List<ReShiftModuleFile>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
-    val context = LocalContext.current
+    var selectedCategory by remember { mutableStateOf(FILTER_ALL) }
     var expandedFolders by remember { mutableStateOf(setOf<String>()) }
+    var importingPaths by remember { mutableStateOf(setOf<String>()) }
+    var installedPaths by remember {
+        mutableStateOf(
+            scriptManager.getScripts()
+                .filter { it.id.startsWith("reshift/") || it.repository == "ReShift Modules" }
+                .map { it.path.removePrefix("ReShiftModules/").trimStart('/') }
+                .toSet()
+        )
+    }
+
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val descriptionSemaphore = remember { Semaphore(permits = 4) }
 
     var moduleToPreview by remember { mutableStateOf<ReShiftModuleFile?>(null) }
     var previewMetadata by remember { mutableStateOf<ModuleMetadataDisplay?>(null) }
     var isFetchingPreview by remember { mutableStateOf(false) }
+    var showCodePreview by remember { mutableStateOf(false) }
 
     val moduleDescriptions = remember { mutableStateMapOf<String, String>() }
+    val isFromLocalAssets = remember(rawModules) {
+        rawModules.isNotEmpty() && rawModules.all { it.downloadUrl.startsWith("asset://") }
+    }
+
+    fun refreshInstalledPaths() {
+        installedPaths = scriptManager.getScripts()
+            .filter { it.id.startsWith("reshift/") || it.repository == "ReShift Modules" }
+            .map { it.path.removePrefix("ReShiftModules/").trimStart('/') }
+            .toSet()
+    }
 
     fun loadModules(forceRefresh: Boolean = false) {
         scope.launch {
-            isLoading = true
+            if (rawModules.isEmpty()) {
+                isLoading = true
+            } else {
+                isRefreshing = true
+            }
             errorMessage = null
             githubApiService.fetchReShiftModules(forceRefresh)
                 .onSuccess { files ->
                     rawModules = files
-                    // Folders start collapsed by default
-                    expandedFolders = emptySet()
+                    if (!forceRefresh) {
+                        expandedFolders = emptySet()
+                    }
                     isLoading = false
+                    isRefreshing = false
+                    if (forceRefresh) {
+                        snackbarHostState.showSnackbar("Synced ${files.size} modules")
+                    }
                 }
                 .onFailure { error ->
                     errorMessage = error.message ?: "Failed to load ReShift modules"
                     isLoading = false
+                    isRefreshing = false
                 }
         }
     }
@@ -85,16 +216,21 @@ fun AssetBrowserScreen(
     }
 
     LaunchedEffect(moduleToPreview) {
+        showCodePreview = false
         val target = moduleToPreview
         if (target != null) {
             isFetchingPreview = true
-            val content = githubApiService.downloadScriptContent(target.downloadUrl)
+            val content = withContext(Dispatchers.IO) {
+                githubApiService.downloadScriptContent(target.downloadUrl)
+            }
             if (content != null) {
-                val metadataMap = scriptManager.extractMetadata(content)
+                val metadataMap = withContext(Dispatchers.Default) {
+                    scriptManager.extractMetadata(content)
+                }
                 val extractedName = metadataMap["name"] as? String
                 val version = (metadataMap["metadata"] as? ModuleMetadata)?.version
                 val description = metadataMap["description"] as? String
-                if (description != null) {
+                if (!description.isNullOrBlank()) {
                     moduleDescriptions[target.path] = description
                 }
                 previewMetadata = ModuleMetadataDisplay(
@@ -120,53 +256,79 @@ fun AssetBrowserScreen(
     }
 
     fun importModule(relativePath: String, content: String) {
+        val wasInstalled = relativePath in installedPaths
         scriptManager.importScriptFromReShift(relativePath, content)
-        Toast.makeText(context, "Module imported successfully!", Toast.LENGTH_SHORT).show()
-        onBack()
+        refreshInstalledPaths()
+        val displayName = relativePath.substringAfterLast("/").removeSuffix(".js")
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val result = snackbarHostState.showSnackbar(
+                message = if (wasInstalled) "Updated $displayName" else "Imported $displayName",
+                actionLabel = "Done",
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                onBack()
+            }
+        }
     }
 
     fun importModuleDirect(file: ReShiftModuleFile) {
+        if (file.path in importingPaths) return
         scope.launch {
-            val content = githubApiService.downloadScriptContent(file.downloadUrl)
+            importingPaths = importingPaths + file.path
+            val content = withContext(Dispatchers.IO) {
+                githubApiService.downloadScriptContent(file.downloadUrl)
+            }
+            importingPaths = importingPaths - file.path
             if (content != null) {
                 importModule(file.path, content)
             } else {
-                Toast.makeText(context, "Failed to download module content", Toast.LENGTH_SHORT).show()
+                snackbarHostState.showSnackbar("Failed to load ${file.fileName}")
             }
         }
     }
 
-    val filteredModules = remember(searchQuery, rawModules) {
-        if (searchQuery.isEmpty()) rawModules
-        else rawModules.filter {
-            it.fileName.contains(searchQuery, ignoreCase = true) ||
-                    it.path.contains(searchQuery, ignoreCase = true) ||
-                    it.folder.contains(searchQuery, ignoreCase = true)
-        }
+    val topLevelCategories = remember(rawModules) {
+        rawModules
+            .mapNotNull { it.folder.trim('/').substringBefore('/').takeIf(String::isNotEmpty) }
+            .distinct()
+            .sortedWith(String.CASE_INSENSITIVE_ORDER)
     }
 
-    val groupedModules = remember(filteredModules) {
-        filteredModules.groupBy { it.folder.ifEmpty { "Root" } }
-    }
-
-    LaunchedEffect(expandedFolders, filteredModules) {
-        val visibleModules = filteredModules.filter {
-            (it.folder.ifEmpty { "Root" }) in expandedFolders || searchQuery.isNotEmpty()
-        }
-        visibleModules.forEach { module ->
-            if (!moduleDescriptions.containsKey(module.path)) {
-                scope.launch {
-                    val content = githubApiService.downloadScriptContent(module.downloadUrl)
-                    if (content != null) {
-                        val metadata = scriptManager.extractMetadata(content)
-                        val desc = metadata["description"] as? String
-                        moduleDescriptions[module.path] = desc?.takeIf { it.isNotBlank() }
-                            ?: module.folder.ifEmpty { module.fileName.removeSuffix(".js") }
-                    } else {
-                        moduleDescriptions[module.path] = module.folder.ifEmpty { module.fileName.removeSuffix(".js") }
-                    }
-                }
+    val filteredModules = remember(searchQuery, selectedCategory, rawModules, installedPaths) {
+        rawModules.filter { module ->
+            val matchesCategory = when (selectedCategory) {
+                FILTER_ALL -> true
+                FILTER_INSTALLED -> module.path in installedPaths
+                else -> module.folder.trim('/').equals(selectedCategory, ignoreCase = true) ||
+                    module.folder.trim('/').startsWith("$selectedCategory/", ignoreCase = true)
             }
+            if (!matchesCategory) return@filter false
+            if (searchQuery.isBlank()) return@filter true
+            val query = searchQuery.trim()
+            module.fileName.contains(query, ignoreCase = true) ||
+                module.path.contains(query, ignoreCase = true) ||
+                module.folder.contains(query, ignoreCase = true) ||
+                moduleDescriptions[module.path]?.contains(query, ignoreCase = true) == true
+        }
+    }
+
+    val moduleTree = remember(filteredModules) {
+        buildModuleTree(filteredModules)
+    }
+
+    val forceExpand = searchQuery.isNotBlank() || selectedCategory == FILTER_INSTALLED
+    val visibleRows = remember(moduleTree, expandedFolders, forceExpand, installedPaths) {
+        buildList {
+            flattenVisibleTree(
+                node = moduleTree,
+                depth = 0,
+                expandedFolders = expandedFolders,
+                forceExpandAll = forceExpand,
+                installedPaths = installedPaths,
+                out = this
+            )
         }
     }
 
@@ -178,30 +340,55 @@ fun AssetBrowserScreen(
         }
     }
 
+    val subtitleText = remember(rawModules, isFromLocalAssets, installedPaths) {
+        if (rawModules.isEmpty()) {
+            "fzer0x/ReShift Repository"
+        } else {
+            val source = if (isFromLocalAssets) "Local Assets" else "GitHub"
+            val installedSuffix = if (installedPaths.isNotEmpty()) " • ${installedPaths.size} installed" else ""
+            "$source • ${rawModules.size} modules$installedSuffix"
+        }
+    }
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             ReShiftTopAppBar(
                 title = "ReShift Modules",
-                subtitle = "fzer0x/ReShift GitHub Repository",
+                subtitle = subtitleText,
                 onBack = onBack,
                 actions = {
-                    IconButton(onClick = { loadModules(forceRefresh = true) }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                    if (expandedFolders.isNotEmpty() && !forceExpand) {
+                        IconButton(onClick = { expandedFolders = emptySet() }) {
+                            Icon(
+                                Icons.Default.UnfoldLess,
+                                contentDescription = "Collapse all folders"
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { loadModules(forceRefresh = true) },
+                        enabled = !isLoading && !isRefreshing
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Sync from GitHub")
                     }
                 }
             )
         }
     ) { padding ->
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+            if (isRefreshing) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
-                placeholder = { Text("Search modules...") },
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+                placeholder = { Text("Search modules or folders...") },
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -214,19 +401,68 @@ fun AssetBrowserScreen(
                 shape = ReShiftButtonShape
             )
 
+            if (rawModules.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = selectedCategory == FILTER_ALL,
+                        onClick = { selectedCategory = FILTER_ALL },
+                        label = { Text("All (${rawModules.size})", fontSize = 12.sp) },
+                        shape = ReShiftChipShape
+                    )
+                    if (installedPaths.isNotEmpty()) {
+                        FilterChip(
+                            selected = selectedCategory == FILTER_INSTALLED,
+                            onClick = {
+                                selectedCategory = if (selectedCategory == FILTER_INSTALLED) FILTER_ALL else FILTER_INSTALLED
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = if (selectedCategory == FILTER_INSTALLED) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            label = { Text("Installed (${installedPaths.size})", fontSize = 12.sp) },
+                            shape = ReShiftChipShape
+                        )
+                    }
+                    topLevelCategories.forEach { category ->
+                        FilterChip(
+                            selected = selectedCategory == category,
+                            onClick = {
+                                selectedCategory = if (selectedCategory == category) FILTER_ALL else category
+                                if (selectedCategory == category) {
+                                    expandedFolders = expandedFolders + category
+                                }
+                            },
+                            label = { Text(category, fontSize = 12.sp) },
+                            shape = ReShiftChipShape
+                        )
+                    }
+                }
+            }
+
             if (isLoading) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(strokeWidth = 3.dp)
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            "Fetching modules from GitHub...",
+                            "Loading ReShift modules...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.outline
                         )
                     }
                 }
-            } else if (errorMessage != null) {
+            } else if (errorMessage != null && rawModules.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -267,17 +503,29 @@ fun AssetBrowserScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            Icons.Default.Extension,
+                            Icons.Default.SearchOff,
                             contentDescription = null,
-                            modifier = Modifier.size(64.dp),
+                            modifier = Modifier.size(56.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                         )
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            "No modules found",
+                            "No matching modules found",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.outline
                         )
+                        if (searchQuery.isNotEmpty() || selectedCategory != FILTER_ALL) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            TextButton(
+                                onClick = {
+                                    searchQuery = ""
+                                    selectedCategory = FILTER_ALL
+                                },
+                                shape = ReShiftButtonShape
+                            ) {
+                                Text("Clear filters")
+                            }
+                        }
                     }
                 }
             } else {
@@ -286,118 +534,186 @@ fun AssetBrowserScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    groupedModules.forEach { (folder, modulesInFolder) ->
-                        val isExpanded = folder in expandedFolders || searchQuery.isNotEmpty()
-                        item {
-                            Surface(
-                                onClick = { toggleFolder(folder) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (isExpanded) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                },
-                                border = if (isExpanded) {
-                                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
-                                } else null,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 2.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                    items(
+                        items = visibleRows,
+                        key = { it.key }
+                    ) { row ->
+                        when (row) {
+                            is AssetTreeRow.FolderRow -> {
+                                val node = row.node
+                                val isExpanded = row.isExpanded
+                                val indentDp = (minOf(row.depth, 4) * 14).dp
+                                val totalCount = node.totalModuleCount
+                                val subFolderCount = node.subFolders.size
+                                val subtitle = buildString {
+                                    if (subFolderCount > 0) {
+                                        append(if (subFolderCount == 1) "1 folder" else "$subFolderCount folders")
+                                        append(" • ")
+                                    }
+                                    append(if (totalCount == 1) "1 module" else "$totalCount modules")
+                                }
+
+                                Surface(
+                                    onClick = { toggleFolder(node.fullPath) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isExpanded) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    },
+                                    border = if (isExpanded) {
+                                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                                    } else null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = indentDp, top = 2.dp, bottom = 2.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .background(
-                                                if (isExpanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-                                                else MaterialTheme.colorScheme.surfaceVariant,
-                                                RoundedCornerShape(10.dp)
-                                            ),
-                                        contentAlignment = Alignment.Center
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(if (row.depth == 0) 44.dp else 36.dp)
+                                                .background(
+                                                    if (isExpanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                                                    else MaterialTheme.colorScheme.surfaceVariant,
+                                                    RoundedCornerShape(10.dp)
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isExpanded) Icons.Default.FolderOpen else Icons.Default.Folder,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(if (row.depth == 0) 24.dp else 20.dp)
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.width(12.dp))
+
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = node.name,
+                                                style = if (row.depth == 0) {
+                                                    MaterialTheme.typography.titleMedium
+                                                } else {
+                                                    MaterialTheme.typography.titleSmall
+                                                },
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = subtitle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+
+                                        if (row.installedCount > 0) {
+                                            BadgePill(
+                                                text = "${row.installedCount} ✓",
+                                                bgColor = SuccessGreen.copy(alpha = 0.16f),
+                                                textColor = SuccessGreen
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                        }
+
+                                        BadgePill(
+                                            text = "$totalCount",
+                                            bgColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                                            textColor = MaterialTheme.colorScheme.primary
+                                        )
+
+                                        Spacer(modifier = Modifier.width(6.dp))
+
                                         Icon(
-                                            imageVector = if (isExpanded) Icons.Default.FolderOpen else Icons.Default.Folder,
+                                            imageVector = if (isExpanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(24.dp)
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(22.dp)
                                         )
                                     }
-
-                                    Spacer(modifier = Modifier.width(14.dp))
-
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = folder.uppercase(),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            letterSpacing = 1.1.sp
-                                        )
-                                        Text(
-                                            text = if (modulesInFolder.size == 1) "1 module" else "${modulesInFolder.size} modules",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.width(8.dp))
-
-                                    BadgePill(
-                                        text = "${modulesInFolder.size}",
-                                        bgColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
-                                        textColor = MaterialTheme.colorScheme.primary
-                                    )
-
-                                    Spacer(modifier = Modifier.width(8.dp))
-
-                                    Icon(
-                                        imageVector = if (isExpanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(24.dp)
-                                    )
                                 }
                             }
-                        }
 
-                        if (isExpanded) {
-                            items(modulesInFolder) { module ->
-                                PaddingBox(modifier = Modifier.padding(start = 6.dp)) {
+                            is AssetTreeRow.FileRow -> {
+                                val module = row.module
+                                val isInstalled = module.path in installedPaths
+                                val isImporting = module.path in importingPaths
+                                val indentDp = (minOf(row.depth, 4) * 14 + 6).dp
+
+                                // Load description lazily only when this row is actually composed/visible
+                                LaunchedEffect(module.path, module.downloadUrl) {
+                                    if (!moduleDescriptions.containsKey(module.path)) {
+                                        descriptionSemaphore.withPermit {
+                                            val content = withContext(Dispatchers.IO) {
+                                                githubApiService.downloadScriptContent(module.downloadUrl)
+                                            }
+                                            val fallback = module.folder.substringAfterLast("/")
+                                                .ifEmpty { module.fileName.removeSuffix(".js") }
+                                            if (content != null) {
+                                                val metadata = withContext(Dispatchers.Default) {
+                                                    scriptManager.extractMetadata(content)
+                                                }
+                                                val desc = metadata["description"] as? String
+                                                moduleDescriptions[module.path] = desc?.takeIf { it.isNotBlank() } ?: fallback
+                                            } else {
+                                                moduleDescriptions[module.path] = fallback
+                                            }
+                                        }
+                                    }
+                                }
+
+                                PaddingBox(modifier = Modifier.padding(start = indentDp)) {
                                     ReShiftCard(
                                         onClick = { moduleToPreview = module }
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(14.dp),
+                                            modifier = Modifier.padding(12.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Box(
                                                 modifier = Modifier
-                                                    .size(40.dp)
+                                                    .size(38.dp)
                                                     .background(
-                                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                                        if (isInstalled) SuccessGreen.copy(alpha = 0.14f)
+                                                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                                                         RoundedCornerShape(8.dp)
                                                     ),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
-                                                    Icons.Default.Extension,
+                                                    if (isInstalled) Icons.Default.CheckCircle else Icons.Default.Extension,
                                                     null,
-                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    tint = if (isInstalled) SuccessGreen else MaterialTheme.colorScheme.primary,
                                                     modifier = Modifier.size(20.dp)
                                                 )
                                             }
-                                            Spacer(Modifier.width(14.dp))
+                                            Spacer(Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    module.fileName.removeSuffix(".js"),
-                                                    fontWeight = FontWeight.Bold,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        module.fileName.removeSuffix(".js"),
+                                                        fontWeight = FontWeight.Bold,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (isInstalled) {
+                                                        BadgePill(
+                                                            text = "Installed",
+                                                            bgColor = SuccessGreen.copy(alpha = 0.15f),
+                                                            textColor = SuccessGreen
+                                                        )
+                                                    }
+                                                }
                                                 Spacer(Modifier.height(2.dp))
                                                 val description = moduleDescriptions[module.path]
                                                 Text(
@@ -408,11 +724,26 @@ fun AssetBrowserScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
-                                            IconButton(
-                                                onClick = { importModuleDirect(module) },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(Icons.Default.Download, "Import", modifier = Modifier.size(20.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            if (isImporting) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier
+                                                        .size(24.dp)
+                                                        .padding(2.dp),
+                                                    strokeWidth = 2.dp
+                                                )
+                                            } else {
+                                                IconButton(
+                                                    onClick = { importModuleDirect(module) },
+                                                    modifier = Modifier.size(36.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isInstalled) Icons.Default.Refresh else Icons.Default.Download,
+                                                        contentDescription = if (isInstalled) "Re-import" else "Import",
+                                                        tint = if (isInstalled) SuccessGreen else MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -426,16 +757,22 @@ fun AssetBrowserScreen(
     }
 
     if (moduleToPreview != null) {
+        val target = moduleToPreview!!
+        val isInstalled = target.path in installedPaths
+        val sizeText = formatFileSize(target.size)
+
         AlertDialog(
             onDismissRequest = { moduleToPreview = null },
             title = {
                 Text(
-                    previewMetadata?.name ?: moduleToPreview!!.fileName.removeSuffix(".js"),
-                    fontWeight = FontWeight.Bold
+                    previewMetadata?.name ?: target.fileName.removeSuffix(".js"),
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     if (isFetchingPreview) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -443,29 +780,87 @@ fun AssetBrowserScreen(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(12.dp))
-                            Text("Loading metadata from GitHub...", style = MaterialTheme.typography.bodyMedium)
+                            Text("Loading module metadata...", style = MaterialTheme.typography.bodyMedium)
                         }
                     } else {
                         val desc = previewMetadata?.description ?: "No description available."
                         Text(desc, style = MaterialTheme.typography.bodyMedium)
-                        if (previewMetadata?.version != null) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                "Version: v${previewMetadata!!.version}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary,
-                                fontWeight = FontWeight.Bold
-                            )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (previewMetadata?.version != null) {
+                                BadgePill(
+                                    text = "v${previewMetadata!!.version}",
+                                    bgColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    textColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                            if (sizeText != null) {
+                                BadgePill(
+                                    text = sizeText,
+                                    bgColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    textColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (isInstalled) {
+                                BadgePill(
+                                    text = "Installed",
+                                    bgColor = SuccessGreen.copy(alpha = 0.16f),
+                                    textColor = SuccessGreen
+                                )
+                            }
                         }
                     }
-                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Spacer(modifier = Modifier.height(12.dp))
                     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = ReShiftChipShape) {
                         Text(
-                            "path: app/src/main/assets/ReShiftModules/${moduleToPreview!!.path}",
+                            "ReShiftModules/${target.path}",
                             modifier = Modifier.padding(8.dp),
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace
                         )
+                    }
+
+                    val content = previewMetadata?.content
+                    if (!isFetchingPreview && !content.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TextButton(
+                            onClick = { showCodePreview = !showCodePreview },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                if (showCodePreview) Icons.Default.KeyboardArrowDown else Icons.Default.Code,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (showCodePreview) "Hide Code Preview" else "Show Code Preview")
+                        }
+                        if (showCodePreview) {
+                            val snippet = remember(content) {
+                                content.lineSequence().take(40).joinToString("\n")
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Text(
+                                    text = snippet,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(10.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -474,24 +869,24 @@ fun AssetBrowserScreen(
                     onClick = {
                         val content = previewMetadata?.content
                         if (content != null) {
-                            importModule(moduleToPreview!!.path, content)
+                            importModule(target.path, content)
                             moduleToPreview = null
                         } else {
-                            importModuleDirect(moduleToPreview!!)
+                            importModuleDirect(target)
                             moduleToPreview = null
                         }
                     },
                     enabled = !isFetchingPreview,
                     shape = ReShiftButtonShape
                 ) {
-                    Icon(Icons.Default.Download, null)
+                    Icon(if (isInstalled) Icons.Default.Refresh else Icons.Default.Download, null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Import Module", fontWeight = FontWeight.Bold)
+                    Text(if (isInstalled) "Re-import Module" else "Import Module", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { moduleToPreview = null }, shape = ReShiftButtonShape) {
-                    Text("Cancel")
+                    Text("Close")
                 }
             },
             shape = ReShiftDialogShape

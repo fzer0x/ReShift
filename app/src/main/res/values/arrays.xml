@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
-        <!-- Default scope for libxposed API 102 / LSPosed framework -->
-        <item>android</item>
+        <!-- Target apps are selected dynamically via LSPosed Manager or XposedService.requestScope -->
     </string-array>
 </resources>

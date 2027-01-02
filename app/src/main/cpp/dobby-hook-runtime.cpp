@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <elf.h>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -39,8 +43,21 @@ struct TraceSlot {
     std::atomic<uint64_t> hits{0};
 };
 
-static std::vector<TraceSlot *> g_trace_slots;
+struct ExecRange {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
+
+struct ModuleInfo {
+    uintptr_t base = 0;
+    std::vector<ExecRange> exec_ranges;
+};
+
+static std::shared_mutex g_registry_mutex;
+static std::vector<std::unique_ptr<TraceSlot>> g_trace_slots;
 static std::unordered_map<uintptr_t, TraceSlot *> g_addr_to_slot;
+static std::unordered_map<uintptr_t, std::vector<uint8_t>> g_saved_patches;
+static std::once_flag g_near_branch_once;
 static std::atomic<bool> g_autoload_started{false};
 
 // Deterministic FNV-1a 32-bit hash matching ZygiskManager.kt & module.cpp
@@ -297,34 +314,72 @@ static bool parse_hook_profile(const std::string &json, std::string &default_mod
     return true;
 }
 
+static bool matches_module_name(const char *dlpi_name, const char *target_name) {
+    if (!dlpi_name || !target_name || target_name[0] == '\0') return false;
+    if (std::strcmp(dlpi_name, target_name) == 0) return true;
+    const char *base = std::strrchr(dlpi_name, '/');
+    return std::strcmp(base ? (base + 1) : dlpi_name, target_name) == 0;
+}
+
 struct ModuleLookupCtx {
     const char *name;
-    uintptr_t base;
+    ModuleInfo info;
 };
 
 static int find_module_cb(struct dl_phdr_info *info, size_t, void *data) {
     auto *ctx = static_cast<ModuleLookupCtx *>(data);
     if (!ctx || !ctx->name || !info || !info->dlpi_name) return 0;
-    if (std::strstr(info->dlpi_name, ctx->name) != nullptr) {
-        ctx->base = static_cast<uintptr_t>(info->dlpi_addr);
+    if (matches_module_name(info->dlpi_name, ctx->name)) {
+        ctx->info.base = static_cast<uintptr_t>(info->dlpi_addr);
+        ctx->info.exec_ranges.clear();
+        for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+            const auto &ph = info->dlpi_phdr[i];
+            if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 && ph.p_memsz > 0) {
+                uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr) + static_cast<uintptr_t>(ph.p_vaddr);
+                uintptr_t end = start + static_cast<uintptr_t>(ph.p_memsz);
+                if (end > start) {
+                    ctx->info.exec_ranges.push_back(ExecRange{start, end});
+                }
+            }
+        }
         return 1;
     }
     return 0;
 }
 
-static uintptr_t wait_for_module_base(const std::string &module_name, int timeout_ms = 30000) {
+static ModuleInfo wait_for_module_info(const std::string &module_name, int timeout_ms = 30000) {
     int elapsed = 0;
     while (elapsed <= timeout_ms) {
-        ModuleLookupCtx ctx{module_name.c_str(), 0};
+        ModuleLookupCtx ctx{module_name.c_str(), {}};
         dl_iterate_phdr(find_module_cb, &ctx);
-        if (ctx.base != 0) return ctx.base;
+        if (ctx.info.base != 0) return ctx.info;
         usleep(250 * 1000);
         elapsed += 250;
     }
-    return 0;
+    return {};
+}
+
+static bool is_range_executable(const ModuleInfo &mod, uintptr_t addr, size_t len) {
+    if (len == 0) return false;
+    uintptr_t end = addr + len;
+    if (end < addr) return false; // overflow guard
+    for (const auto &r : mod.exec_ranges) {
+        if (addr >= r.start && end <= r.end) return true;
+    }
+    return false;
+}
+
+static bool is_valid_insn_alignment(uintptr_t addr) {
+#if defined(__aarch64__)
+    return (addr & 0x3u) == 0;
+#else
+    (void)addr;
+    return true;
+#endif
 }
 
 static void trace_pre_handler(void *address, DobbyRegisterContext * /* ctx */) {
+    std::shared_lock<std::shared_mutex> lock(g_registry_mutex);
     auto it = g_addr_to_slot.find(reinterpret_cast<uintptr_t>(address));
     if (it == g_addr_to_slot.end() || !it->second) return;
     uint64_t count = it->second->hits.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -336,51 +391,110 @@ static void trace_pre_handler(void *address, DobbyRegisterContext * /* ctx */) {
 }
 
 static int apply_entries(const std::vector<HookEntry> &hooks) {
-    int applied = 0;
+    // Group hooks by module so we only poll once per unloaded library
+    std::unordered_map<std::string, std::vector<const HookEntry *>> by_module;
+    bool enable_near_branch = false;
     for (const auto &entry : hooks) {
-        uintptr_t base = wait_for_module_base(entry.module_name, 30000);
-        if (base == 0) {
-            LOGW("Module %s not loaded in time for %s::%s",
-                 entry.module_name.c_str(), entry.class_name.c_str(), entry.method_name.c_str());
+        by_module[entry.module_name].push_back(&entry);
+        if (entry.near_branch) enable_near_branch = true;
+    }
+
+    if (enable_near_branch) {
+        std::call_once(g_near_branch_once, []() {
+            dobby_enable_near_branch_trampoline();
+        });
+    }
+
+    int applied = 0;
+    for (const auto &pair : by_module) {
+        const std::string &module_name = pair.first;
+        const auto &entries = pair.second;
+        ModuleInfo mod = wait_for_module_info(module_name, 30000);
+        if (mod.base == 0) {
+            LOGW("Module %s not loaded in time (%zu hook(s) skipped)",
+                 module_name.c_str(), entries.size());
             continue;
         }
 
-        if (entry.near_branch) {
-            dobby_enable_near_branch_trampoline();
-        }
-
-        void *target = reinterpret_cast<void *>(base + static_cast<uintptr_t>(entry.rva));
-        std::string label = entry.class_name + "::" + entry.method_name;
-
-        if (entry.action == "code_patch" && !entry.patch_bytes_hex.empty()) {
-            std::vector<uint8_t> patch;
-            if (!hex_to_bytes(entry.patch_bytes_hex, patch)) {
-                LOGW("Invalid patchBytesHex for %s", label.c_str());
+        for (const HookEntry *entry : entries) {
+            std::string label = entry->class_name + "::" + entry->method_name;
+            uintptr_t target_addr = mod.base + static_cast<uintptr_t>(entry->rva);
+            if (target_addr < mod.base || !is_valid_insn_alignment(target_addr)) {
+                LOGW("Invalid or unaligned target %s @ %s+0x%llx",
+                     label.c_str(), module_name.c_str(),
+                     static_cast<unsigned long long>(entry->rva));
                 continue;
             }
-            int rc = DobbyCodePatch(target, patch.data(), static_cast<uint32_t>(patch.size()));
-            if (rc == 0) {
-                ++applied;
-                LOGI("[PATCH] %s @ %s+0x%llx (%zu bytes, %s)",
-                     label.c_str(), entry.module_name.c_str(),
-                     static_cast<unsigned long long>(entry.rva),
-                     patch.size(), entry.preset.c_str());
-            } else {
-                LOGW("[PATCH] Failed %s (rc=%d)", label.c_str(), rc);
-            }
-        } else {
-            auto *slot = new TraceSlot{label, {0}};
-            g_trace_slots.push_back(slot);
-            g_addr_to_slot[reinterpret_cast<uintptr_t>(target)] = slot;
+            void *target = reinterpret_cast<void *>(target_addr);
 
-            int rc = DobbyInstrument(target, trace_pre_handler);
-            if (rc == 0) {
-                ++applied;
-                LOGI("[INSTR] %s @ %s+0x%llx",
-                     label.c_str(), entry.module_name.c_str(),
-                     static_cast<unsigned long long>(entry.rva));
+            if (entry->action == "code_patch" && !entry->patch_bytes_hex.empty()) {
+                std::vector<uint8_t> patch;
+                if (!hex_to_bytes(entry->patch_bytes_hex, patch)) {
+                    LOGW("Invalid patchBytesHex for %s", label.c_str());
+                    continue;
+                }
+                if (!is_range_executable(mod, target_addr, patch.size())) {
+                    LOGW("Patch out of executable segment bounds for %s @ %s+0x%llx (%zu bytes)",
+                         label.c_str(), module_name.c_str(),
+                         static_cast<unsigned long long>(entry->rva), patch.size());
+                    continue;
+                }
+                {
+                    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
+                    if (g_saved_patches.find(target_addr) == g_saved_patches.end()) {
+                        std::vector<uint8_t> orig(patch.size());
+                        std::memcpy(orig.data(), target, patch.size());
+                        g_saved_patches.emplace(target_addr, std::move(orig));
+                    }
+                }
+                int rc = DobbyCodePatch(target, patch.data(), static_cast<uint32_t>(patch.size()));
+                if (rc == 0) {
+                    ++applied;
+                    LOGI("[PATCH] %s @ %s+0x%llx (%zu bytes, %s)",
+                         label.c_str(), module_name.c_str(),
+                         static_cast<unsigned long long>(entry->rva),
+                         patch.size(), entry->preset.c_str());
+                } else {
+                    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
+                    g_saved_patches.erase(target_addr);
+                    LOGW("[PATCH] Failed %s (rc=%d)", label.c_str(), rc);
+                }
             } else {
-                LOGW("[INSTR] Failed %s (rc=%d)", label.c_str(), rc);
+                if (!is_range_executable(mod, target_addr, 4)) {
+                    LOGW("Instrument target out of executable segment bounds for %s @ %s+0x%llx",
+                         label.c_str(), module_name.c_str(),
+                         static_cast<unsigned long long>(entry->rva));
+                    continue;
+                }
+                {
+                    std::shared_lock<std::shared_mutex> lock(g_registry_mutex);
+                    if (g_addr_to_slot.find(target_addr) != g_addr_to_slot.end()) {
+                        LOGI("[INSTR] Skipping duplicate hook %s @ %s+0x%llx",
+                             label.c_str(), module_name.c_str(),
+                             static_cast<unsigned long long>(entry->rva));
+                        continue;
+                    }
+                }
+                auto slot = std::make_unique<TraceSlot>();
+                slot->label = label;
+                TraceSlot *raw_slot = slot.get();
+                {
+                    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
+                    g_addr_to_slot[target_addr] = raw_slot;
+                    g_trace_slots.push_back(std::move(slot));
+                }
+
+                int rc = DobbyInstrument(target, trace_pre_handler);
+                if (rc == 0) {
+                    ++applied;
+                    LOGI("[INSTR] %s @ %s+0x%llx",
+                         label.c_str(), module_name.c_str(),
+                         static_cast<unsigned long long>(entry->rva));
+                } else {
+                    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
+                    g_addr_to_slot.erase(target_addr);
+                    LOGW("[INSTR] Failed %s (rc=%d)", label.c_str(), rc);
+                }
             }
         }
     }
@@ -440,4 +554,28 @@ int reshift_apply_hook_profile(const char *json_path) {
     std::string json = read_file_text(json_path);
     if (json.empty()) return -1;
     return reshift_apply_hook_profile_json(json.c_str());
+}
+
+extern "C" __attribute__((visibility("default")))
+int reshift_revert_all_hooks() {
+    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
+    int reverted = 0;
+
+    for (auto &kv : g_saved_patches) {
+        void *target = reinterpret_cast<void *>(kv.first);
+        if (DobbyCodePatch(target, kv.second.data(), static_cast<uint32_t>(kv.second.size())) == 0) {
+            ++reverted;
+        }
+    }
+    g_saved_patches.clear();
+
+    for (auto &kv : g_addr_to_slot) {
+        void *target = reinterpret_cast<void *>(kv.first);
+        if (DobbyDestroy(target) == 0) {
+            ++reverted;
+        }
+    }
+    g_addr_to_slot.clear();
+    g_trace_slots.clear();
+    return reverted;
 }

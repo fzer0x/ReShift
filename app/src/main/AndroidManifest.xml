@@ -44,7 +44,7 @@
             android:value="ReShift Dynamic Device Fingerprint Spoofer &amp; Hardware Spoofer" />
         <meta-data
             android:name="xposedminversion"
-            android:value="102" />
+            android:value="82" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />
@@ -125,10 +125,8 @@
         <provider
             android:name="ox.fzer0x.snakeloader.spoofer.DeviceSpooferProvider"
             android:authorities="ox.fzer0x.snakeloader.spoofer.provider"
-            android:exported="true"
-            android:permission="ox.fzer0x.snakeloader.PERMISSION_SPOOFER_IPC"
-            android:grantUriPermissions="true"
-            tools:ignore="ExportedContentProvider" />
+            android:exported="false"
+            android:permission="ox.fzer0x.snakeloader.PERMISSION_SPOOFER_IPC" />
 
         <receiver
             android:name="ox.fzer0x.snakeloader.spoofer.SpooferActivationReceiver"

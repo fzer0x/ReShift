@@ -56,6 +56,7 @@
 # Xposed and LibXposed Entry Points
 -keep class ox.fzer0x.snakeloader.xposed.** { *; }
 -keepclassmembers class ox.fzer0x.snakeloader.xposed.** { *; }
+-keep class io.github.libxposed.service.** { *; }
 
 # Keep App Class and Manifest Components
 -keep class ox.fzer0x.snakeloader.ReShiftApp { *; }

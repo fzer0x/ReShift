@@ -8,6 +8,7 @@ import ox.fzer0x.snakeloader.di.appModule
 import ox.fzer0x.snakeloader.security.SecurityStateManager
 import ox.fzer0x.snakeloader.security.EncryptionManager
 import ox.fzer0x.snakeloader.spoofer.SpooferNotificationHelper
+import ox.fzer0x.snakeloader.xposed.XposedServiceManager
 
 class ReShiftApp : Application() {
     companion object {
@@ -19,6 +20,7 @@ class ReShiftApp : Application() {
         
         SecurityStateManager.initialize(this)
         EncryptionManager.initialize(this)
+        XposedServiceManager.init()
         
         startKoin {
             androidContext(this@ReShiftApp)

@@ -14,6 +14,7 @@ import javax.net.ssl.HttpsURLConnection
 
 import ox.fzer0x.snakeloader.utils.ShellExecutor
 import ox.fzer0x.snakeloader.utils.InputValidator
+import ox.fzer0x.snakeloader.utils.AssetScriptResolver
 import ox.fzer0x.snakeloader.security.CertificatePinner
 import java.net.URI
 import java.net.URLDecoder
@@ -496,24 +497,10 @@ class GitHubApiService(private val context: Context) {
             }
 
             if (assetRelativePath != null) {
-                val decodedPath = try { URLDecoder.decode(assetRelativePath, "UTF-8") } catch (_: Exception) { assetRelativePath }
-                val cleanPath = decodedPath.replace("MOD - GAME/", "GAMES/")
-                val candidates = listOf(
-                    cleanPath,
-                    decodedPath,
-                    "GAMES/" + cleanPath.substringAfterLast("/"),
-                    "DEVELOPMENT/" + cleanPath.substringAfterLast("/")
-                )
-                for (cand in candidates) {
-                    try {
-                        val localContent = context.assets.open("ReShiftModules/$cand").bufferedReader().use { it.readText() }
-                        if (localContent.isNotBlank()) {
-                            Log.i(TAG, "Loaded module from local APK asset: ReShiftModules/$cand")
-                            return@withContext localContent
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed reading asset $cand: ${e.message}")
-                    }
+                val resolved = AssetScriptResolver.resolveAssetContent(context, assetRelativePath)
+                if (resolved != null) {
+                    Log.i(TAG, "Loaded module from local APK asset: ReShiftModules/${resolved.second}")
+                    return@withContext resolved.first
                 }
             }
 
@@ -543,24 +530,10 @@ class GitHubApiService(private val context: Context) {
 
             // Fallback 1: Local APK asset fallback for ReShiftModules
             if (assetRelativePath != null) {
-                val decodedPath = try { URLDecoder.decode(assetRelativePath, "UTF-8") } catch (_: Exception) { assetRelativePath }
-                val cleanPath = decodedPath.replace("MOD - GAME/", "GAMES/")
-                val candidates = listOf(
-                    cleanPath,
-                    decodedPath,
-                    "GAMES/" + cleanPath.substringAfterLast("/"),
-                    "DEVELOPMENT/" + cleanPath.substringAfterLast("/")
-                )
-                for (cand in candidates) {
-                    try {
-                        val localContent = context.assets.open("ReShiftModules/$cand").bufferedReader().use { it.readText() }
-                        if (localContent.isNotBlank()) {
-                            Log.i(TAG, "Loaded module from local asset fallback: ReShiftModules/$cand")
-                            return@withContext localContent
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Asset fallback failed for ReShiftModules/$cand: ${e.message}")
-                    }
+                val resolved = AssetScriptResolver.resolveAssetContent(context, assetRelativePath)
+                if (resolved != null) {
+                    Log.i(TAG, "Loaded module from local asset fallback: ReShiftModules/${resolved.second}")
+                    return@withContext resolved.first
                 }
             }
 
@@ -574,6 +547,14 @@ class GitHubApiService(private val context: Context) {
             val owner = "fzer0x"
             val repo = "ReShift"
             val targetPrefix = "app/src/main/assets/ReShiftModules/"
+
+            if (!forceRefresh) {
+                val localModules = fetchLocalReShiftModules()
+                if (localModules.isNotEmpty()) {
+                    Log.i(TAG, "Loaded ${localModules.size} local asset modules")
+                    return@withContext Result.success(localModules.sortedWith(compareBy({ it.folder }, { it.fileName })))
+                }
+            }
 
             try {
                 val treeUrlString = "$GITHUB_API_BASE/repos/$owner/$repo/git/trees/HEAD?recursive=1"

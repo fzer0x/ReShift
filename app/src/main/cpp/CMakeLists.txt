@@ -112,6 +112,9 @@ target_include_directories(reshift_spoofer_native PRIVATE
     ${dobby_SOURCE_DIR}/include
 )
 
+target_compile_options(reshift_spoofer_native PRIVATE -fvisibility=hidden -ffunction-sections -fdata-sections)
+target_link_options(reshift_spoofer_native PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,--gc-sections")
+
 target_link_libraries(
     reshift_spoofer_native
     bytehook::bytehook
@@ -131,7 +134,8 @@ target_include_directories(reshift_hook_runtime PRIVATE
     ${dobby_SOURCE_DIR}/include
 )
 
-target_compile_options(reshift_hook_runtime PRIVATE -fvisibility=hidden -std=c++17)
+target_compile_options(reshift_hook_runtime PRIVATE -fvisibility=hidden -ffunction-sections -fdata-sections -std=c++17)
+target_link_options(reshift_hook_runtime PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,--gc-sections")
 
 target_link_libraries(
     reshift_hook_runtime

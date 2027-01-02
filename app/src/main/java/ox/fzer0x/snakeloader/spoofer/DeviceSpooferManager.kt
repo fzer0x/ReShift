@@ -64,6 +64,7 @@ class DeviceSpooferManager(
 
             cachedProfiles.clear()
             configData.profiles.forEach { cachedProfiles[it.profileId] = it }
+            ox.fzer0x.snakeloader.xposed.XposedServiceManager.syncRemotePreferences(gson.toJson(configData))
         } catch (e: Throwable) {
             e.printStackTrace()
             val defaultProfiles = DeviceSpooferPresets.ALL_PRESETS
@@ -96,22 +97,32 @@ class DeviceSpooferManager(
             val json = gson.toJson(configData)
             configFile.writeText(json)
 
-            // Save to SharedPreferences for LSPosed XSharedPreferences IPC
+            // 1. Sync to libxposed API 102 RemotePreferences (queued automatically if service binds later)
+            ox.fzer0x.snakeloader.xposed.XposedServiceManager.syncRemotePreferences(json)
+
+            // 2. Save to SharedPreferences for legacy LSPosed New-XSharedPreferences IPC.
+            // Use commit() so the XML file is flushed synchronously before force-stop / hot-reload.
             try {
-                val prefs = context.getSharedPreferences("spoofer_prefs", Context.MODE_PRIVATE)
+                @Suppress("DEPRECATION")
+                val prefs = try {
+                    context.getSharedPreferences("spoofer_prefs", Context.MODE_WORLD_READABLE)
+                } catch (_: SecurityException) {
+                    context.getSharedPreferences("spoofer_prefs", Context.MODE_PRIVATE)
+                }
                 prefs.edit()
                     .putString("config_json", json)
                     .remove("active_profile_json") // Remove stale legacy key
-                    .apply()
+                    .commit()
             } catch (e: Exception) {
                 e.printStackTrace()
             }
 
             if (ShellExecutor.isRootAvailable()) {
                 // Persist root-only copy under /data/adb/reshift and scrub legacy world-readable /tmp & prop leaks
+                val escapedConfigPath = configFile.absolutePath.replace("'", "'\\''")
                 ShellExecutor.execute(
                     "mkdir -p /data/adb/reshift && chmod 700 /data/adb/reshift && " +
-                        "cp ${configFile.absolutePath} $rootConfigPath && chmod 600 $rootConfigPath && " +
+                        "cp '$escapedConfigPath' '$rootConfigPath' && chmod 600 '$rootConfigPath' && " +
                         "rm -f /data/local/tmp/reshift_spoofer.json /data/local/tmp/spoofer_config.json && " +
                         "setprop persist.reshift.spoofer_active \"\" 2>/dev/null; " +
                         "setprop persist.reshift.global_profile_id \"\" 2>/dev/null || true",
@@ -196,7 +207,14 @@ class DeviceSpooferManager(
     fun addOrUpdateProfile(profile: DeviceProfile) {
         val updatedList = configData.profiles.filter { it.profileId != profile.profileId }.toMutableList()
         updatedList.add(0, profile) // Put active profile at position 0
-        saveConfig(configData.copy(profiles = updatedList, globalProfileId = profile.profileId))
+        val updatedMappings = configData.packageMappings.mapValues { (_, mappedId) ->
+            if (mappedId == "DISABLED" || mappedId == "NONE") mappedId else profile.profileId
+        }
+        saveConfig(configData.copy(
+            profiles = updatedList,
+            packageMappings = updatedMappings,
+            globalProfileId = profile.profileId
+        ))
     }
 
     @Synchronized
@@ -224,20 +242,41 @@ class DeviceSpooferManager(
                 updatedProfiles = list
             }
         }
-        saveConfig(configData.copy(globalProfileId = profileId, profiles = updatedProfiles))
+        // Keep all active target app mappings in sync with the newly selected device profile
+        val updatedMappings = if (profileId != null) {
+            configData.packageMappings.mapValues { (_, mappedId) ->
+                if (mappedId == "DISABLED" || mappedId == "NONE") mappedId else profileId
+            }
+        } else {
+            configData.packageMappings
+        }
+        saveConfig(configData.copy(
+            globalProfileId = profileId,
+            profiles = updatedProfiles,
+            packageMappings = updatedMappings
+        ))
         triggerActivationNotification(profileId?.let { getProfileById(it) })
         killTargetApps()
     }
 
+    fun getConfigJson(): String = gson.toJson(configData)
+
     fun killTargetApps() {
         try {
             if (ShellExecutor.isRootAvailable()) {
-                ShellExecutor.execute("am force-stop com.toralabs.deviceinfo", useRoot = true)
-                ShellExecutor.execute("am force-stop com.finalwire.aida64", useRoot = true)
-                ShellExecutor.execute("am force-stop com.cpuid.cpu_z", useRoot = true)
-                configData.packageMappings.keys.forEach { pkg ->
-                    ShellExecutor.execute("am force-stop $pkg", useRoot = true)
-                }
+                val validPkg = Regex("^[a-zA-Z0-9._]+$")
+                val targets = linkedSetOf(
+                    "com.toralabs.deviceinfo",
+                    "com.finalwire.aida64",
+                    "com.cpuid.cpu_z"
+                )
+                targets.addAll(configData.packageMappings.keys)
+                targets.addAll(ox.fzer0x.snakeloader.xposed.XposedServiceManager.state.value.scopePackages)
+                targets
+                    .filter { validPkg.matches(it) && !ox.fzer0x.snakeloader.xposed.FingerprintSpooferHook.shouldSkipTarget(it) }
+                    .forEach { pkg ->
+                        ShellExecutor.execute("am force-stop '$pkg'", useRoot = true)
+                    }
             }
         } catch (e: Throwable) {
             e.printStackTrace()

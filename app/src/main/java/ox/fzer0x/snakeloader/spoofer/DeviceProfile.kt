@@ -31,11 +31,60 @@ data class DeviceProfile(
     @SerializedName("drmDeviceId") val drmDeviceId: String = "0123456789abcdef",
     @SerializedName("isGlobal") val isGlobal: Boolean = false,
     @SerializedName("targetPackages") val targetPackages: List<String> = emptyList(),
+    @SerializedName("enableNativeHooks") val enableNativeHooks: Boolean? = true,
     @SerializedName("spoofNativeGpu") val spoofNativeGpu: Boolean? = true,
     @SerializedName("hideProcAndRoot") val hideProcAndRoot: Boolean? = true,
-    @SerializedName("spoofVerifiedBoot") val spoofVerifiedBoot: Boolean? = true
+    @SerializedName("spoofVerifiedBoot") val spoofVerifiedBoot: Boolean? = true,
+    @SerializedName("spoofWidevineId") val spoofWidevineId: Boolean? = true,
+    @SerializedName("widevineSecurityLevel") val widevineSecurityLevel: String? = "L1",
+    @SerializedName("widevineSystemId") val widevineSystemId: String? = null,
+    @SerializedName("simOperator") val simOperator: String? = "310260",
+    @SerializedName("simOperatorName") val simOperatorName: String? = "T-Mobile",
+    @SerializedName("simCountryIso") val simCountryIso: String? = "us",
+    @SerializedName("simSerialNumber") val simSerialNumber: String? = null,
+    @SerializedName("phoneNumber") val phoneNumber: String? = null
 ) {
     val isNativeGpuSpoofEnabled: Boolean get() = spoofNativeGpu != false
     val isProcAndRootHidingEnabled: Boolean get() = hideProcAndRoot != false
     val isVerifiedBootSpoofEnabled: Boolean get() = spoofVerifiedBoot != false
+    val isNativeHooksEnabled: Boolean
+        get() = enableNativeHooks != false &&
+            (isNativeGpuSpoofEnabled || isProcAndRootHidingEnabled || isVerifiedBootSpoofEnabled)
+    val isWidevineSpoofEnabled: Boolean get() = spoofWidevineId != false
+
+    val resolvedWidevineSecurityLevel: String
+        get() = widevineSecurityLevel?.uppercase()?.takeIf { it == "L1" || it == "L3" } ?: "L1"
+
+    val resolvedWidevineSystemId: String?
+        get() = widevineSystemId?.trim()?.takeIf { it.isNotEmpty() }
+
+    val resolvedSimOperator: String
+        get() = simOperator?.filter { it.isDigit() }?.takeIf { it.length in 5..6 } ?: "310260"
+
+    val resolvedSimOperatorName: String
+        get() = simOperatorName?.takeIf { it.isNotBlank() } ?: "T-Mobile"
+
+    val resolvedSimCountryIso: String
+        get() = simCountryIso?.lowercase()?.takeIf { it.length == 2 } ?: "us"
+
+    val resolvedImsi: String
+        get() {
+            val op = resolvedSimOperator
+            val msinLen = (15 - op.length).coerceAtLeast(9)
+            val imeiDigits = imei.filter { it.isDigit() }
+            return op + imeiDigits.takeLast(msinLen).padStart(msinLen, '0')
+        }
+
+    val resolvedSimSerialNumber: String
+        get() = simSerialNumber?.takeIf { it.isNotBlank() } ?: run {
+            val cc = if (resolvedSimCountryIso == "de") "49" else "01"
+            val imeiDigits = imei.filter { it.isDigit() }.padEnd(14, '0')
+            "89$cc" + resolvedSimOperator.take(4).padEnd(4, '0') + imeiDigits.take(12)
+        }
+
+    val resolvedPhoneNumber: String
+        get() = phoneNumber?.takeIf { it.isNotBlank() } ?: run {
+            val digits = imei.filter { it.isDigit() }.takeLast(7).padStart(7, '0')
+            if (resolvedSimCountryIso == "de") "+49170$digits" else "+1555$digits"
+        }
 }
